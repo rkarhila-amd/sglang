@@ -1129,6 +1129,8 @@ class Envs:
     # AMD, ROCm, and AITER
     # ===================================================================
     SGLANG_USE_AITER = EnvBool(False)
+    # MiMo-V2.6 on gfx950: fused RoPE + V scale + bf16 KV-cache insert (decode and DFLASH verify, M <= 128).
+    SGLANG_ROCM_MIMO_FUSED_FRONT = EnvBool(False)
     # gfx950, ROCM_QUICK_REDUCE_QUANTIZATION=INT4: run QuickReduce through aiter's
     # QuickAllReduce dispatcher (FlyDSL INT4) instead of SGLang's HIP INT4 kernel.
     SGLANG_USE_AITER_FLYDSL_QUICK_REDUCE = EnvBool(False)
