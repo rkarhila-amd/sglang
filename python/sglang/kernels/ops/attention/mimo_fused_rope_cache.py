@@ -230,7 +230,11 @@ def try_mimo_fused_rope_cache(
         return False
     if q.dtype != k.dtype or q.dtype != v.dtype or q.dtype != torch.bfloat16:
         return False
-    if key_cache.dtype != q.dtype or value_cache.dtype != q.dtype:
+    # bf16 caches, or fp8 e4m3fn caches: the kernel divides K and V by the cache scales and the store converts
+    if key_cache.dtype != value_cache.dtype or key_cache.dtype not in (
+        q.dtype,
+        torch.float8_e4m3fn,
+    ):
         return False
     if rotary_emb.rotary_dim != 64:
         return False
