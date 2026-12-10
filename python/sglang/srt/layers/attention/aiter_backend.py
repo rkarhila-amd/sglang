@@ -5306,9 +5306,11 @@ class AiterAttnBackend(AttentionBackend):
                     # tensor each replay and break the captured pointer).
                     seqused_k = self.forward_metadata.verify_seqlen_k
                     if seqused_k is None:
-                        seqused_k = (
-                            forward_batch.seq_lens + self.forward_metadata.max_q_len
-                        )
+                        # The per-forward add above (hit, made in the graph region at the
+                        # first layer): one add a forward instead of one a layer, and the
+                        # same tensor every layer, so the FlyDSL wrapper's int32 copy of it
+                        # is cached too.
+                        seqused_k = hit[1]
                     if (
                         self.muse_verify_kernels
                         and not layer.is_cross_attention
