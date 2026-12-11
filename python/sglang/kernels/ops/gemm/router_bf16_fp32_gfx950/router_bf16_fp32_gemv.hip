@@ -1,6 +1,6 @@
-// gfx950 small-M bf16 x fp32 router GEMV, M <= 32, N % NT == 0, K % (WAVES * 64 * 4) == 0:
+// gfx950 small-M bf16 x fp32 router GEMV, M <= 32, N % NT == 0, K % 256 == 0:
 //   out[m, n] = sum_k float(x[m, k]) * w[n, k]
-// A workgroup owns NT = 2 expert rows of w and all K, split across WAVES = 12 waves (768 threads).
+// A workgroup owns NT expert rows of w and all K, split across WAVES waves (WAVES * 64 threads).
 // Each lane loads 4 fp32 weights (16 bytes, nontemporal) and 4 bf16 activations (8 bytes) per step,
 // accumulating M_TILE x NT fp32 partials. Reduction is deterministic: fixed-order __shfl_down
 // across the 64 lanes of each wave, then fixed-order summation across WAVES in LDS (no atomics).
@@ -117,6 +117,14 @@ __device__ __forceinline__ void router_gemv_body(const Args& a) {
         router_gemv_body<M_TILE, NT, WAVES>(a);                                                  \
     }
 
+ROUTER_BF16_FP32(8, 2, 8)
 ROUTER_BF16_FP32(8, 2, 12)
+ROUTER_BF16_FP32(8, 2, 16)
+ROUTER_BF16_FP32(8, 4, 8)
+ROUTER_BF16_FP32(8, 4, 12)
+ROUTER_BF16_FP32(8, 4, 16)
+ROUTER_BF16_FP32(8, 8, 8)
+ROUTER_BF16_FP32(8, 8, 12)
+ROUTER_BF16_FP32(8, 8, 16)
 ROUTER_BF16_FP32(16, 2, 12)
 ROUTER_BF16_FP32(32, 2, 12)
