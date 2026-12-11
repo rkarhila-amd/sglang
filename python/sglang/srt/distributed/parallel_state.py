@@ -792,7 +792,11 @@ class GroupCoordinator:
             ):
                 self._on_comm_stream = True
                 try:
-                    return comm_stream.run_on_comm_stream(self.all_reduce, input_)
+                    def _ar(x):
+                        out = comm_stream.fly_fp16_allreduce(self, x)
+                        return out if out is not None else self.all_reduce(x)
+
+                    return comm_stream.run_on_comm_stream(_ar, input_)
                 finally:
                     self._on_comm_stream = False
 

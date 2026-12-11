@@ -88,6 +88,44 @@ def should_use_comm_stream(input_: torch.Tensor) -> bool:
     )
 
 
+_fly = {}
+
+
+def fly_fp16_allreduce(group, input_: torch.Tensor) -> Optional[torch.Tensor]:
+    """aiter FlyQuickAllReduce, mesh, fp16 wire format, grid SGLANG_PREFILL_AR_FLY_FP16_GRID (built on first use on
+    every rank alike). None if not configured or not available."""
+    grid = int(envs.SGLANG_PREFILL_AR_FLY_FP16_GRID.get())
+    if grid <= 0 or input_.dtype not in (torch.bfloat16, torch.float16):
+        return None
+    key = (group.unique_name, input_.device.index)
+    eng = _fly.get(key)
+    if eng is None:
+        try:
+            from aiter.ops.flydsl.allreduce_policy import TwoShotRung
+            from aiter.ops.flydsl.quick_allreduce import FlyQuickAllReduce
+
+            eng = FlyQuickAllReduce(
+                group=group.cpu_group,
+                device=input_.device,
+                rank=group.rank_in_group,
+                world_size=group.world_size,
+                algorithm="mesh",
+                min_bytes=0,
+                rs_codec="fp16",
+                ladder=(TwoShotRung(min_bytes=0, super_tile=8, grid_cap=grid, block=256),),
+            )
+            logger.info("prefill all-reduce: FlyDSL mesh fp16, grid %d", grid)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("FlyDSL fp16 all-reduce unavailable (%s); using the group's backend", e)
+            eng = False
+        _fly[key] = eng
+    if eng is False:
+        return None
+    out = torch.empty_like(input_)
+    eng.allreduce(input_, out, stream=torch.cuda.current_stream(input_.device))
+    return out
+
+
 def run_on_comm_stream(fn: Callable[[torch.Tensor], Optional[torch.Tensor]], input_: torch.Tensor):
     """``fn(input_)`` on the communication stream, ordered after the caller's stream and before its next work.
     Returns fn's result (or input_ for an in-place fn that returns None)."""

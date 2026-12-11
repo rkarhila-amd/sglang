@@ -1141,6 +1141,10 @@ class Envs:
     SGLANG_PREFILL_AR_COMM_CUS = EnvInt(32)
     # Smallest all-reduce (bytes) that goes to the communication stream inside the split region.
     SGLANG_PREFILL_AR_ASYNC_MIN_BYTES = EnvInt(16 * 1024 * 1024)
+    # In that region use aiter's FlyDSL mesh all-reduce with the fp16 wire format (no quantization; one rounding to
+    # bf16) on a grid of this many workgroups instead of the TP group's usual backend (RCCL / custom all-reduce).
+    # 0: off. 64 with 32 comm CUs measured best.
+    SGLANG_PREFILL_AR_FLY_FP16_GRID = EnvInt(0)
     # gfx950, ROCM_QUICK_REDUCE_QUANTIZATION=INT4: run QuickReduce through aiter's
     # QuickAllReduce dispatcher (FlyDSL INT4) instead of SGLang's HIP INT4 kernel.
     SGLANG_USE_AITER_FLYDSL_QUICK_REDUCE = EnvBool(False)
