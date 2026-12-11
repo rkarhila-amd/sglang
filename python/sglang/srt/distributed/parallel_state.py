@@ -519,6 +519,7 @@ class GroupCoordinator:
                 qr_rocm_arch_available,
             )
 
+        self._on_comm_stream = False
         self.pynccl_comm: Optional[PyNcclCommunicator] = None
         if use_pynccl and self.world_size > 1:
             self.pynccl_comm = PyNcclCommunicator(
@@ -777,6 +778,23 @@ class GroupCoordinator:
 
         if self.hpu_communicator is not None and not self.hpu_communicator.disabled:
             return self.hpu_communicator.all_reduce(input_)
+
+        # Stream-parallel prefill (SGLANG_MIMO_PREFILL_STREAM_SPLIT): a large all-reduce inside the split region
+        # runs on the communication stream so it overlaps the other micro-batch's compute. Quick reduce is left
+        # where it is: its persistent full-GPU kernel cannot share the GPU.
+        if not self._on_comm_stream:
+            from sglang.srt.distributed.device_communicators import comm_stream
+
+            if comm_stream.should_use_comm_stream(input_) and not (
+                self.qr_comm is not None
+                and not self.qr_comm.disabled
+                and self.qr_comm.should_quick_allreduce(input_)
+            ):
+                self._on_comm_stream = True
+                try:
+                    return comm_stream.run_on_comm_stream(self.all_reduce, input_)
+                finally:
+                    self._on_comm_stream = False
 
         if self.xpu_communicator is not None and not self.xpu_communicator.disabled:
             # Route through inplace_all_reduce custom op so Dynamo treats this as

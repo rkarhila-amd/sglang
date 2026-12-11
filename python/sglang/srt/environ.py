@@ -1133,6 +1133,14 @@ class Envs:
     SGLANG_ROCM_MIMO_FUSED_FRONT = EnvBool(False)
     # MiMo-V2.6 on gfx950: small-M bf16 x fp32 router GEMV in MoEGate (M <= 32).
     SGLANG_MIMO_ROUTER_SMALLM = EnvBool(False)
+    # MiMo-V2 prefill: run the two TBO halves of an extend batch on two streams (stream-parallel micro-batches),
+    # with large TP all-reduces on a dedicated communication stream, so one half's all-reduce overlaps the other
+    # half's compute. Needs --enable-two-batch-overlap (only extend batches are split under this flag).
+    SGLANG_MIMO_PREFILL_STREAM_SPLIT = EnvBool(False)
+    # CUs reserved for that communication stream (0: no CU mask, the stream gets high priority instead).
+    SGLANG_PREFILL_AR_COMM_CUS = EnvInt(32)
+    # Smallest all-reduce (bytes) that goes to the communication stream inside the split region.
+    SGLANG_PREFILL_AR_ASYNC_MIN_BYTES = EnvInt(16 * 1024 * 1024)
     # gfx950, ROCM_QUICK_REDUCE_QUANTIZATION=INT4: run QuickReduce through aiter's
     # QuickAllReduce dispatcher (FlyDSL INT4) instead of SGLang's HIP INT4 kernel.
     SGLANG_USE_AITER_FLYDSL_QUICK_REDUCE = EnvBool(False)

@@ -110,7 +110,25 @@ def build_attention_backends(*, model_runner: ModelRunner) -> AttentionBackends:
         ),
     )
 
-    if get_exec().overlap.enable_two_batch_overlap and not model_runner.is_draft_worker:
+    from sglang.srt.environ import envs
+
+    stream_split = (
+        envs.SGLANG_MIMO_PREFILL_STREAM_SPLIT.get()
+        and not get_exec().overlap.enable_two_batch_overlap
+        and not model_runner.is_draft_worker
+    )
+    if stream_split:
+        # Stream-parallel prefill: per-half attention metadata for split extend batches only. The primary
+        # serves every other batch, and the children stay out of the CUDA-graph paths (decode is unchanged).
+        attn_backend = TboAttnBackend.init_new(
+            lambda: _build_resolved_backend(
+                model_runner=model_runner,
+                resolved=resolved,
+                init_new_workspace=False,
+            )
+        )
+        attn_backend.primary.tbo_supports_cuda_graph = False
+    elif get_exec().overlap.enable_two_batch_overlap and not model_runner.is_draft_worker:
         attn_backend = TboAttnBackend.init_new(
             lambda: _build_resolved_backend(
                 model_runner=model_runner,

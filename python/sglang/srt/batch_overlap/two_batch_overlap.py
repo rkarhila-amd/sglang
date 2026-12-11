@@ -1014,6 +1014,118 @@ def model_forward_stages(
     return hidden_states
 
 
+_stream_split_streams = {}
+
+
+def model_forward_stream_split(
+    layers,
+    positions: torch.Tensor,
+    forward_batch: ForwardBatch,
+    hidden_states: torch.Tensor,
+    capture_indices=(),
+    aux_packer=None,
+):
+    """Stream-parallel micro-batches: the two TBO halves run whole layers on two streams (half A on the current
+    stream, half B on a side stream, issued A layer i then B layer i). Half B's layer i waits for half A's layer i
+    (B's queries read A's KV of that layer); half A never reads B. Large all-reduces go to the communication stream
+    (``comm_stream``), so one half's all-reduce overlaps the other half's compute. Layers run through their plain
+    forward; only the attention backend is switched per half, as in execute_overlapped_operations."""
+    from dataclasses import replace
+
+    from sglang.srt.batch_overlap.operations import _resolve_tbo_child_contexts
+    from sglang.srt.distributed.device_communicators.comm_stream import comm_stream_region
+    from sglang.srt.model_executor.forward_context import forward_context, get_forward_context
+
+    stream = residual_batch.stream_of(forward_batch)
+    pending = stream.pending
+    hidden_states, residual = stream.export(hidden_states)
+    parts = _model_forward_tbo_split_inputs(
+        hidden_states=hidden_states,
+        residual=residual,
+        positions=positions,
+        forward_batch=forward_batch,
+        zero_allocator=None,
+        layer_input_rows=layers[0].attn_boundary.incoming_residual_rows,
+    )
+    for part in parts:
+        part["hidden_states"], child_stream = ResidualStream.from_handoff(
+            part["hidden_states"],
+            part.pop("residual"),
+            pending.update if pending is not None else None,
+        )
+        part["forward_batch"].residual_stream = child_stream
+    original_len = hidden_states.shape[0]
+    forward_batch.residual_stream = None
+    del pending, stream, hidden_states, residual
+
+    ctx_a, ctx_b = _resolve_tbo_child_contexts()
+    ctxs = []
+    for part, ctx in zip(parts, (ctx_a, ctx_b)):
+        fb = part["forward_batch"]
+        ctxs.append(
+            replace(
+                ctx if ctx is not None else get_forward_context(),
+                moe_num_token_non_padded=fb.moe_num_token_non_padded,
+                tbo_parent_token_range=fb.tbo_parent_token_range,
+                tbo_parent_dp_offset=fb.tbo_parent_dp_offset,
+            )
+        )
+    main = torch.cuda.current_stream()
+    side = _stream_split_streams.get(main.device)
+    if side is None:
+        side = _stream_split_streams[main.device] = torch.cuda.Stream(device=main.device)
+    side.wait_stream(main)
+    streams = (main, side)
+    from sglang.srt.layers.aux_hidden_states import AuxHiddenStatePacker
+
+    capture_indices = set(capture_indices)
+    n_cap = len(capture_indices)
+    packers = [AuxHiddenStatePacker(n_cap), AuxHiddenStatePacker(n_cap)] if n_cap else [None, None]
+    with comm_stream_region():
+        for j, layer in enumerate(layers):
+            done_a = None
+            for i, part in enumerate(parts):
+                s = streams[i]
+                with torch.cuda.stream(s), forward_context(ctxs[i]):
+                    if i == 1:
+                        s.wait_event(done_a)
+                    part["hidden_states"] = layer(
+                        part["positions"],
+                        part["hidden_states"],
+                        part["forward_batch"],
+                        captured_last_layer_outputs=packers[i] if j in capture_indices else None,
+                    )
+                    if i == 0:
+                        done_a = torch.cuda.Event()
+                        done_a.record(s)
+    main.wait_stream(side)
+    if n_cap:
+        # The halves' captures into the model's packer (its first n_cap slots), rows in token order: one copy.
+        a_cap, b_cap = packers[0].finalize(), packers[1].finalize()
+        feat = a_cap.shape[-1] // n_cap
+        rows_a, rows = a_cap.shape[0], a_cap.shape[0] + b_cap.shape[0]
+        like = a_cap[:1, :feat].expand(rows, feat)  # shape / dtype only, no storage
+        for c in range(n_cap):
+            slot = aux_packer.slot(like)
+            slot[:rows_a].copy_(a_cap[:, c * feat : (c + 1) * feat])
+            slot[rows_a:].copy_(b_cap[:, c * feat : (c + 1) * feat])
+    outputs = []
+    for part in parts:
+        outputs.append(
+            dict(
+                hidden_states=part["hidden_states"],
+                forward_batch=part["forward_batch"],
+                residual=residual_batch.stream_of(part["forward_batch"]),
+            )
+        )
+    hidden_states, forward_batch.residual_stream = _model_forward_tbo_merge_outputs(
+        *outputs, original_len
+    )
+    for output in outputs:
+        output["forward_batch"].residual_stream = None
+    return hidden_states
+
+
 def _model_forward_tbo_split_inputs(
     hidden_states: torch.Tensor,
     residual: torch.Tensor,
