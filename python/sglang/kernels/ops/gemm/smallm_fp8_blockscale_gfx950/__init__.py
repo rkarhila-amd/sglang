@@ -24,6 +24,10 @@ SHAPES = {
     (4096, 2048): ((8, 1, 4, 8), (16, 1, 2, 16), (32, 1, 4, 8)),
     (2560, 4096): ((32, 1, 4, 16),),
     (4096, 1024): ((32, 1, 2, 8),),
+    # MiMo-V2.6-Pro qkv_proj at TP8 (N 3392 = 212 tiles of 16, 27 scale rows; K 6144). Only M <= 16 (DFLASH
+    # verify at c1: 8 rows): 8.3 us with the quant fused vs ~21 us for the separate quant + bpreshuffle GEMM;
+    # at M 32 it is slower than the GEMM.
+    (3392, 6144): ((16, 1, 6, 16),),
 }
 _mod = None
 _fns = {}
@@ -45,6 +49,7 @@ _BEATS_PREQUANTIZED_MAX_M = {
     (4096, 2048): 16,
     (2560, 4096): 12,
     (4096, 1024): 16,
+    (3392, 6144): 16,
 }
 
 
@@ -77,7 +82,7 @@ def try_smallm_fp8_bs_linear(x, WQ, w_scale):
         and x.stride(0) % 8 == 0
         and x.data_ptr() % 16 == 0
         and getattr(WQ, "is_shuffled", False)
-        and w_scale.shape == (N // 128, K // 128)
+        and w_scale.shape == (-(-N // 128), K // 128)  # a last partial 128-row scale block
         and w_scale.is_contiguous()
         and cfg is not None
         and not torch.compiler.is_compiling()
