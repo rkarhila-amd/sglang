@@ -1096,6 +1096,13 @@ def model_forward_stream_split(
     capture_indices = set(capture_indices)
     n_cap = len(capture_indices)
     packers = [AuxHiddenStatePacker(n_cap), AuxHiddenStatePacker(n_cap)] if n_cap else [None, None]
+    from sglang.srt.layers.dp_attention import _DpGatheredBufferWrapper as _dpw
+
+    dp_saved = {
+        k: getattr(_dpw, k, None)
+        for k in ("_global_dp_buffer_len", "_local_dp_buffer_len", "_dp_max_padding",
+                  "_global_num_tokens", "_global_num_tokens_gpu")
+    }
     with comm_stream_region():
         for j, layer in enumerate(layers):
             done_a = None
@@ -1123,6 +1130,9 @@ def model_forward_stream_split(
                         done_a = torch.cuda.Event()
                         done_a.record(s)
     main.wait_stream(side)
+    # the parent batch's DP buffer lengths again (the next batch may be unsplit)
+    for k, v in dp_saved.items():
+        setattr(_dpw, k, v)
     if n_cap:
         # The halves' captures into the model's packer (its first n_cap slots), rows in token order: one copy.
         a_cap, b_cap = packers[0].finalize(), packers[1].finalize()
