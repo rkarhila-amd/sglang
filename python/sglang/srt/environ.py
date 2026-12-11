@@ -1145,6 +1145,10 @@ class Envs:
     # bf16) on a grid of this many workgroups instead of the TP group's usual backend (RCCL / custom all-reduce).
     # 0: off. 64 with 32 comm CUs measured best.
     SGLANG_PREFILL_AR_FLY_FP16_GRID = EnvInt(0)
+    # Smallest extend batch (tokens) the stream split takes. 32768: whole 32K chunks only (half 16384); smaller
+    # halves reach GEMM rows a model's tables may not serve well (e.g. bf16 N6144 K2048 at M 8192 picks a FlyDSL
+    # tile that fails to launch on gfx950 with the current AITER).
+    SGLANG_MIMO_PREFILL_SPLIT_MIN_TOKENS = EnvInt(32768)
     # gfx950, ROCM_QUICK_REDUCE_QUANTIZATION=INT4: run QuickReduce through aiter's
     # QuickAllReduce dispatcher (FlyDSL INT4) instead of SGLang's HIP INT4 kernel.
     SGLANG_USE_AITER_FLYDSL_QUICK_REDUCE = EnvBool(False)

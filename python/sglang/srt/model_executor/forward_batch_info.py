@@ -2100,7 +2100,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             and not model_runner.is_draft_worker
             and self.forward_mode == ForwardMode.EXTEND
             and self.extend_seq_lens_cpu is not None
-            and sum(self.extend_seq_lens_cpu) >= 4096
+            and sum(self.extend_seq_lens_cpu) >= int(envs.SGLANG_MIMO_PREFILL_SPLIT_MIN_TOKENS.get())
             and type(model_runner.attn_backend).__name__ == "TboAttnBackend"
         ):
             # Stream-parallel prefill (MiMo-V2): split large extend batches into two halves, every rank alike
