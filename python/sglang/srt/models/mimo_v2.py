@@ -24,6 +24,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from sglang.kernels.ops.gemm.bf16_fp32 import linear_bf16_fp32
+from sglang.kernels.ops.gemm.router_bf16_fp32_gfx950 import try_router_bf16_fp32
 from sglang.srt.batch_overlap.two_batch_overlap import model_forward_stages
 from sglang.srt.configs.model_config import get_mimo_v2_fused_qkv_expected_tp_size
 from sglang.srt.distributed.utils import get_group_rank_size
@@ -410,6 +411,21 @@ class MoEGate(nn.Module):
         )
 
     def forward(self, hidden_states):
+        if (
+            envs.SGLANG_MIMO_ROUTER_SMALLM.get()
+            and self.dtype == torch.float32
+            and self.weight.dtype == torch.float32
+            and self.weight.ndim == 2
+            and self.weight.shape[0] == 384
+            and hidden_states.is_cuda
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.ndim == 2
+            and hidden_states.is_contiguous()
+            and hidden_states.shape[0] <= 32
+        ):
+            out = try_router_bf16_fp32(hidden_states, self.weight)
+            if out is not None:
+                return out
         if self.hpc_kernel_min_m is not None:
             return linear_bf16_fp32(
                 hidden_states,
