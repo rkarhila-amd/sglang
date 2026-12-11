@@ -1142,8 +1142,11 @@ def model_forward_stream_split(
                 residual=residual_batch.stream_of(part["forward_batch"]),
             )
         )
+    # The layers' outputs are full token rows (the split input may have been scattered: dense FFN fully DP), so
+    # the merged length is the parent's token count, not the split input's row count.
+    merged_len = max(p["forward_batch"].tbo_parent_token_range[1] for p in parts)
     hidden_states, forward_batch.residual_stream = _model_forward_tbo_merge_outputs(
-        *outputs, original_len
+        *outputs, merged_len
     )
     for output in outputs:
         output["forward_batch"].residual_stream = None
