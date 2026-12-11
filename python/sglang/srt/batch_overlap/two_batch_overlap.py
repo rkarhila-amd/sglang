@@ -1033,6 +1033,7 @@ def model_forward_stream_split(
     from dataclasses import replace
 
     from sglang.srt.batch_overlap.operations import _resolve_tbo_child_contexts
+    from sglang.srt.layers.dp_attention import set_dp_buffer_len
     from sglang.srt.distributed.device_communicators.comm_stream import comm_stream_region
     from sglang.srt.model_executor.forward_context import forward_context, get_forward_context
 
@@ -1100,6 +1101,15 @@ def model_forward_stream_split(
             done_a = None
             for i, part in enumerate(parts):
                 s = streams[i]
+                fb = part["forward_batch"]
+                # per-half DP buffer lengths, as _StageExecutor sets them before every stage: the layer's
+                # gather of scattered rows (dense FFN fully DP) sizes its buffers from them
+                set_dp_buffer_len(
+                    fb.global_dp_buffer_len,
+                    fb.tbo_padded_len,
+                    fb.dp_padding_mode.is_max_len(),
+                    fb.global_num_tokens_cpu,
+                )
                 with torch.cuda.stream(s), forward_context(ctxs[i]):
                     if i == 1:
                         s.wait_event(done_a)
