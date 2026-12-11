@@ -1058,6 +1058,20 @@ def model_forward_stream_split(
     forward_batch.residual_stream = None
     del pending, stream, hidden_states, residual
 
+    if not getattr(model_forward_stream_split, "_logged", False):
+        model_forward_stream_split._logged = True
+        for k, part in enumerate(parts):
+            fb = part["forward_batch"]
+            hs = part["hidden_states"]
+            logger.info(
+                "stream split part %d: hidden %s, positions %s, input_ids %s, parent range %s, padded %s, "
+                "extend_seq_lens_cpu %s, seq_lens_cpu %s, batch_size %s, fb.positions %s",
+                k, tuple(getattr(hs, "shape", ())), tuple(part["positions"].shape),
+                tuple(fb.input_ids.shape) if fb.input_ids is not None else None,
+                fb.tbo_parent_token_range, fb.tbo_padded_len, fb.extend_seq_lens_cpu,
+                None if fb.seq_lens_cpu is None else fb.seq_lens_cpu.tolist(), fb.batch_size,
+                None if fb.positions is None else tuple(fb.positions.shape),
+            )
     ctx_a, ctx_b = _resolve_tbo_child_contexts()
     ctxs = []
     for part, ctx in zip(parts, (ctx_a, ctx_b)):
