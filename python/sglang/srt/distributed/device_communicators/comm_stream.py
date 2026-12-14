@@ -170,6 +170,8 @@ class _CustomMeshAR32:
         src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tile_ar_bf16_gfx950.hip")
         self.mod = build_gfx950_module(src, "sglang_mesh_ar32_")
         self.fn = HipKernel(self.mod, "mesh_ar_bf16_32wg_512").fn
+        self.fn_inplace = HipKernel(self.mod, "mesh_ar_bf16_32wg_512_inplace").fn
+        self.inplace = os.environ.get("SGLANG_PREFILL_AR_CUSTOM_INPLACE", "1") != "0"
 
         # Single contiguous hipMalloc block per rank (raw hipMalloc base pointer, guaranteed IPC-exportable):
         #   [0, out_bytes):                        out_buf  (SLOTS x MAX_ELEMS bf16)
@@ -226,6 +228,23 @@ class _CustomMeshAR32:
         slot = self.seq % self.SLOTS
         seq = self.seq
         self.seq += 1
+        stream = torch.cuda.current_stream(inp.device).cuda_stream
+        if self.inplace:
+            # In-place pull all-gather directly into caller's normal L2-cached `inp` tensor (zero IPC on output)
+            args = _MeshAR32Args(
+                src=inp.data_ptr(),
+                out=(ctypes.c_void_p * 8)(*self.out_ptrs),  # used as 2-slot ag_inbox (1 shard/slot)
+                rs_inbox=(ctypes.c_void_p * 8)(*self.inbox_ptrs),
+                rs_flags=(ctypes.c_void_p * 8)(*self.rs_flag_ptrs),
+                ag_flags=(ctypes.c_void_p * 8)(*self.ag_flag_ptrs),
+                rank=self.rank,
+                elems=elems,
+                seq=seq,
+            )
+            params = (ctypes.c_void_p * 1)(ctypes.addressof(args))
+            rc = self.hip.hipModuleLaunchKernel(self.fn_inplace, 32, 1, 1, 512, 1, 1, 0, stream, params, None)
+            self.check_hip(rc, "mesh_ar_bf16_32wg_512_inplace")
+            return inp
         byte_off = slot * self.MAX_ELEMS * 2
         args = _MeshAR32Args(
             src=inp.data_ptr(),
@@ -238,7 +257,6 @@ class _CustomMeshAR32:
             seq=seq,
         )
         params = (ctypes.c_void_p * 1)(ctypes.addressof(args))
-        stream = torch.cuda.current_stream(inp.device).cuda_stream
         rc = self.hip.hipModuleLaunchKernel(self.fn, 32, 1, 1, 512, 1, 1, 0, stream, params, None)
         self.check_hip(rc, "mesh_ar_bf16_32wg_512")
         return self.out_buf[slot, :elems].view(inp.shape)
