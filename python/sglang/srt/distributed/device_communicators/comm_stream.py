@@ -171,7 +171,7 @@ class _CustomMeshAR32:
         self.mod = build_gfx950_module(src, "sglang_mesh_ar32_")
         self.fn = HipKernel(self.mod, "mesh_ar_bf16_32wg_512").fn
         self.fn_inplace = HipKernel(self.mod, "mesh_ar_bf16_32wg_512_inplace").fn
-        self.inplace = os.environ.get("SGLANG_PREFILL_AR_CUSTOM_INPLACE", "1") != "0"
+        self.inplace = os.environ.get("SGLANG_PREFILL_AR_CUSTOM_INPLACE", "0") == "1"
 
         # Single contiguous hipMalloc block per rank (raw hipMalloc base pointer, guaranteed IPC-exportable):
         #   [0, out_bytes):                        out_buf  (SLOTS x MAX_ELEMS bf16)
