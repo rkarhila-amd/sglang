@@ -1085,12 +1085,19 @@ def model_forward_stream_split(
                 tbo_parent_dp_offset=fb.tbo_parent_dp_offset,
             )
         )
+    from sglang.srt.distributed.device_communicators.comm_stream import (
+        comm_stream_region,
+        get_compute_streams,
+    )
+
     main = torch.cuda.current_stream()
     side = _stream_split_streams.get(main.device)
     if side is None:
         side = _stream_split_streams[main.device] = torch.cuda.Stream(device=main.device)
-    side.wait_stream(main)
-    streams = (main, side)
+    comp_a, comp_b = get_compute_streams(main.device)
+    unmasked_streams = (main, side)
+    masked_streams = (comp_a, comp_b)
+    prev_stream = [main, main]
     from sglang.srt.layers.aux_hidden_states import AuxHiddenStatePacker
 
     capture_indices = set(capture_indices)
@@ -1103,33 +1110,91 @@ def model_forward_stream_split(
         for k in ("_global_dp_buffer_len", "_local_dp_buffer_len", "_dp_max_padding",
                   "_global_num_tokens", "_global_num_tokens_gpu")
     }
+
+    def _set_dp(fb):
+        set_dp_buffer_len(
+            fb.global_dp_buffer_len,
+            fb.tbo_padded_len,
+            fb.dp_padding_mode.is_max_len(),
+            fb.global_num_tokens_cpu,
+        )
+
     with comm_stream_region():
         for j, layer in enumerate(layers):
-            done_a = None
-            for i, part in enumerate(parts):
-                s = streams[i]
-                fb = part["forward_batch"]
-                # per-half DP buffer lengths, as _StageExecutor sets them before every stage: the layer's
-                # gather of scattered rows (dense FFN fully DP) sizes its buffers from them
-                set_dp_buffer_len(
-                    fb.global_dp_buffer_len,
-                    fb.tbo_padded_len,
-                    fb.dp_padding_mode.is_max_len(),
-                    fb.global_num_tokens_cpu,
-                )
-                with torch.cuda.stream(s), forward_context(ctxs[i]):
-                    if i == 1:
-                        s.wait_event(done_a)
-                    part["hidden_states"] = layer(
-                        part["positions"],
-                        part["hidden_states"],
-                        part["forward_batch"],
-                        captured_last_layer_outputs=packers[i] if j in capture_indices else None,
-                    )
-                    if i == 0:
-                        done_a = torch.cuda.Event()
-                        done_a.record(s)
-    main.wait_stream(side)
+            # SWA layers (60/70): run compute on 224-CU streams (7 CUs/SE) complementary to the 32-CU comm stream.
+            # Full-attention layers (10/70): run on unmasked streams so attention keeps all 256 CUs.
+            is_swa = getattr(layer, "is_swa_layer", lambda: False)()
+            layer_streams = masked_streams if is_swa else unmasked_streams
+            can_two_phase = hasattr(layer, "attn_boundary") and hasattr(layer, "ffn_boundary") and hasattr(layer, "self_attn") and hasattr(layer, "mlp")
+
+            if can_two_phase:
+                # Phase 1: Attention (writes KV cache + o_proj) then immediately issue AR1 on comm_stream.
+                # Half B waits for half A's self_attn (NOT AR1_A), so self_attn_B overlaps AR1_A.
+                attn_done_a = None
+                for i, part in enumerate(parts):
+                    s = layer_streams[i]
+                    if s is not prev_stream[i]:
+                        s.wait_stream(prev_stream[i])
+                        prev_stream[i] = s
+                    fb = part["forward_batch"]
+                    _set_dp(fb)
+                    with torch.cuda.stream(s), forward_context(ctxs[i]):
+                        if i == 1 and attn_done_a is not None:
+                            s.wait_event(attn_done_a)
+                        h = layer.attn_boundary.prepare(
+                            part["hidden_states"],
+                            fb,
+                            capture_gathered=packers[i] if j in capture_indices else None,
+                        )
+                        if h.shape[0] != 0:
+                            h = layer.self_attn(
+                                positions=part["positions"],
+                                hidden_states=h,
+                                forward_batch=fb,
+                            )
+                        if i == 0:
+                            attn_done_a = torch.cuda.Event()
+                            attn_done_a.record(s)
+                        h = layer.attn_boundary.finish(h, fb)
+                        # Issue AR1 on comm_stream now (clears owed so ffn_boundary.prepare runs norm only).
+                        part["hidden_states"] = residual_batch.stream_of(fb).complete(h)
+
+                # Phase 2: FFN/MoE then immediately issue AR2 on comm_stream.
+                # Half A's MoE overlaps AR1_B; half B's MoE overlaps AR2_A; next layer's half A attn overlaps AR2_B.
+                for i, part in enumerate(parts):
+                    s = layer_streams[i]
+                    fb = part["forward_batch"]
+                    _set_dp(fb)
+                    with torch.cuda.stream(s), forward_context(ctxs[i]):
+                        h = layer.ffn_boundary.prepare(part["hidden_states"], fb)
+                        with layer.ffn_boundary.exit(fb) as ffn_exit:
+                            h = layer.mlp(h, fb)
+                        h = ffn_exit.finish(h)
+                        part["hidden_states"] = residual_batch.stream_of(fb).complete(h)
+            else:
+                done_a = None
+                for i, part in enumerate(parts):
+                    s = layer_streams[i]
+                    if s is not prev_stream[i]:
+                        s.wait_stream(prev_stream[i])
+                        prev_stream[i] = s
+                    fb = part["forward_batch"]
+                    _set_dp(fb)
+                    with torch.cuda.stream(s), forward_context(ctxs[i]):
+                        if i == 1:
+                            s.wait_event(done_a)
+                        part["hidden_states"] = layer(
+                            part["positions"],
+                            part["hidden_states"],
+                            part["forward_batch"],
+                            captured_last_layer_outputs=packers[i] if j in capture_indices else None,
+                        )
+                        if i == 0:
+                            done_a = torch.cuda.Event()
+                            done_a.record(s)
+    for s in prev_stream:
+        if s is not main:
+            main.wait_stream(s)
     # the parent batch's DP buffer lengths again (the next batch may be unsplit)
     for k, v in dp_saved.items():
         setattr(_dpw, k, v)

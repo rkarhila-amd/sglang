@@ -1,29 +1,28 @@
 """All-reduces on a dedicated communication stream, for overlapping one micro-batch's all-reduce with another's
 compute (MiMo-V2 stream-parallel prefill, SGLANG_MIMO_PREFILL_STREAM_SPLIT).
 
-Inside ``comm_stream_region()`` a large all-reduce (>= SGLANG_PREFILL_AR_ASYNC_MIN_BYTES) is issued on the
-communication stream: it waits for the caller's stream, runs there, and the caller's stream waits for it. The
-caller sees the usual synchronous semantics on its own stream; a micro-batch on another stream keeps computing
-meanwhile. On ROCm the stream is restricted to SGLANG_PREFILL_AR_COMM_CUS CUs (hipExtStreamCreateWithCUMask, spread
-evenly over the CU index space) so it always has CUs; 0 means no mask and a high-priority stream instead.
-
-All ranks issue their all-reduces in the same order (the caller's host order), which RCCL requires; a single
-communication stream per device keeps them in that order on the GPU as well.
+On MI355X (256 CUs = 32 Shader Engines x 8 CUs/SE), 32 comm CUs = 1 CU per SE and 224 compute CUs = 7 CUs per SE
+is the minimum symmetric partition that keeps compute GEMMs at full speed (0% slowdown).
 """
 
 import contextlib
 import ctypes
 import logging
+import os
 from typing import Callable, Optional
 
 import torch
+import torch.distributed as dist
 
 from sglang.srt.environ import envs
 
 logger = logging.getLogger(__name__)
 
-_streams = {}
+_comm_streams = {}
+_comp_streams = {}
 _active = 0
+_fly = {}
+_custom = {}
 
 
 @contextlib.contextmanager
@@ -48,35 +47,63 @@ def _hip_lib():
     return ctypes.CDLL("libamdhip64.so")
 
 
+def _make_masked_stream(dev_idx: int, cus: list[int], ncu: int) -> torch.cuda.Stream:
+    words = (ncu + 31) // 32
+    mask = (ctypes.c_uint32 * words)()
+    for c in cus:
+        mask[c // 32] |= 1 << (c % 32)
+    hip = _hip_lib()
+    hip.hipExtStreamCreateWithCUMask.argtypes = [
+        ctypes.POINTER(ctypes.c_void_p), ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32)]
+    handle = ctypes.c_void_p()
+    with torch.cuda.device(dev_idx):
+        rc = hip.hipExtStreamCreateWithCUMask(ctypes.byref(handle), words, mask)
+    if rc != 0:
+        raise RuntimeError(f"hipExtStreamCreateWithCUMask failed: {rc}")
+    return torch.cuda.ExternalStream(handle.value, device=torch.device("cuda", dev_idx))
+
+
+def _comm_cus_for(ncu: int, req: int) -> list[int]:
+    k = min(req, ncu)
+    return sorted({int(i * ncu / k) for i in range(k)})
+
+
 def get_comm_stream(device: torch.device) -> torch.cuda.Stream:
     key = (device.index if device.index is not None else torch.cuda.current_device())
-    s = _streams.get(key)
+    s = _comm_streams.get(key)
     if s is not None:
         return s
     ncu_req = int(envs.SGLANG_PREFILL_AR_COMM_CUS.get())
     if ncu_req > 0 and torch.version.hip is not None:
         ncu = torch.cuda.get_device_properties(key).multi_processor_count
-        k = min(ncu_req, ncu)
-        cus = sorted({int(i * ncu / k) for i in range(k)})
-        words = (ncu + 31) // 32
-        mask = (ctypes.c_uint32 * words)()
-        for c in cus:
-            mask[c // 32] |= 1 << (c % 32)
-        hip = _hip_lib()
-        hip.hipExtStreamCreateWithCUMask.argtypes = [
-            ctypes.POINTER(ctypes.c_void_p), ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32)]
-        handle = ctypes.c_void_p()
-        with torch.cuda.device(key):
-            rc = hip.hipExtStreamCreateWithCUMask(ctypes.byref(handle), words, mask)
-        if rc != 0:
-            raise RuntimeError(f"hipExtStreamCreateWithCUMask failed: {rc}")
-        s = torch.cuda.ExternalStream(handle.value, device=torch.device("cuda", key))
+        cus = _comm_cus_for(ncu, ncu_req)
+        s = _make_masked_stream(key, cus, ncu)
         logger.info("prefill all-reduce communication stream: %d of %d CUs", len(cus), ncu)
     else:
         s = torch.cuda.Stream(device=torch.device("cuda", key), priority=-1)
         logger.info("prefill all-reduce communication stream: high priority, no CU mask")
-    _streams[key] = s
+    _comm_streams[key] = s
     return s
+
+
+def get_compute_streams(device: torch.device) -> tuple[torch.cuda.Stream, torch.cuda.Stream]:
+    """Two compute streams complementary to the comm stream (e.g. 224 CUs = 7/SE on MI355X when comm is 32 CUs)."""
+    key = (device.index if device.index is not None else torch.cuda.current_device())
+    pair = _comp_streams.get(key)
+    if pair is not None:
+        return pair
+    ncu_req = int(envs.SGLANG_PREFILL_AR_COMM_CUS.get())
+    if ncu_req > 0 and torch.version.hip is not None:
+        ncu = torch.cuda.get_device_properties(key).multi_processor_count
+        comm_set = set(_comm_cus_for(ncu, ncu_req))
+        comp_cus = [c for c in range(ncu) if c not in comm_set]
+        pair = (_make_masked_stream(key, comp_cus, ncu), _make_masked_stream(key, comp_cus, ncu))
+        logger.info("prefill compute streams (2x): %d of %d CUs", len(comp_cus), ncu)
+    else:
+        dev = torch.device("cuda", key)
+        pair = (torch.cuda.Stream(device=dev), torch.cuda.Stream(device=dev))
+    _comp_streams[key] = pair
+    return pair
 
 
 def should_use_comm_stream(input_: torch.Tensor) -> bool:
@@ -88,12 +115,118 @@ def should_use_comm_stream(input_: torch.Tensor) -> bool:
     )
 
 
-_fly = {}
+class _MeshAR32Args(ctypes.Structure):
+    _fields_ = [
+        ("src", ctypes.c_void_p),
+        ("out", ctypes.c_void_p * 8),
+        ("rs_inbox", ctypes.c_void_p * 8),
+        ("rs_flags", ctypes.c_void_p * 8),
+        ("ag_flags", ctypes.c_void_p * 8),
+        ("rank", ctypes.c_int32),
+        ("elems", ctypes.c_int32),
+        ("seq", ctypes.c_uint32),
+    ]
+
+
+class _CustomMeshAR32:
+    """Multi-process 8-GPU IPC wrapper for tile_ar_bf16_gfx950.hip (32 WGs x 512 threads, exact fp32 sum)."""
+
+    SLOTS = 4
+    MAX_ELEMS = 16384 * 6144  # one 16K half of a 32K chunk
+
+    def __init__(self, group, device: torch.device):
+        from sglang.kernels.jit.utils.hipcc import HipKernel, build_gfx950_module, check_hip, hip_lib
+
+        assert group.world_size == 8, f"custom 32-CU AR requires TP8, got {group.world_size}"
+        self.rank = group.rank_in_group
+        self.device = device
+        self.hip = hip_lib()
+        self.check_hip = check_hip
+        self.hip.hipIpcGetMemHandle.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        self.hip.hipIpcOpenMemHandle.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_char * 64, ctypes.c_uint]
+
+        src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tile_ar_bf16_gfx950.hip")
+        self.mod = build_gfx950_module(src, "sglang_mesh_ar32_")
+        self.fn = HipKernel(self.mod, "mesh_ar_bf16_32wg_512").fn
+
+        # Local buffers (out_buf has SLOTS=4 independent halves so in-flight ARs never alias consumer reads)
+        self.out_buf = torch.empty((self.SLOTS, self.MAX_ELEMS), dtype=torch.bfloat16, device=device)
+        self.rs_inbox = torch.empty(self.MAX_ELEMS, dtype=torch.bfloat16, device=device)
+        self.rs_flags = torch.zeros(32 * 8, dtype=torch.int32, device=device)
+        self.ag_flags = torch.zeros(32 * 8, dtype=torch.int32, device=device)
+        torch.cuda.synchronize(device)
+
+        self.out_ptrs = self._exchange_ipc(group, self.out_buf)
+        self.inbox_ptrs = self._exchange_ipc(group, self.rs_inbox)
+        self.rs_flag_ptrs = self._exchange_ipc(group, self.rs_flags)
+        self.ag_flag_ptrs = self._exchange_ipc(group, self.ag_flags)
+        self.seq = 1
+        logger.info("prefill all-reduce: custom 32-CU bf16 mesh (fp32 sum), max %d elems x %d slots",
+                    self.MAX_ELEMS, self.SLOTS)
+
+    def _exchange_ipc(self, group, tensor: torch.Tensor) -> list[int]:
+        raw = (ctypes.c_char * 64)()
+        self.check_hip(self.hip.hipIpcGetMemHandle(raw, ctypes.c_void_p(tensor.data_ptr())), "hipIpcGetMemHandle")
+        handles = [None] * 8
+        dist.all_gather_object(handles, bytes(raw), group=group.cpu_group)
+        ptrs = []
+        for p, hb in enumerate(handles):
+            if p == self.rank:
+                ptrs.append(tensor.data_ptr())
+            else:
+                h = (ctypes.c_char * 64).from_buffer_copy(hb)
+                ptr = ctypes.c_void_p()
+                # hipIpcMemLazyEnablePeerAccess = 1
+                self.check_hip(self.hip.hipIpcOpenMemHandle(ctypes.byref(ptr), h, 1), f"hipIpcOpenMemHandle peer {p}")
+                ptrs.append(ptr.value)
+        return ptrs
+
+    def run(self, inp: torch.Tensor) -> Optional[torch.Tensor]:
+        if inp.dtype != torch.bfloat16 or not inp.is_contiguous():
+            return None
+        elems = inp.numel()
+        if elems > self.MAX_ELEMS or elems % 64 != 0:
+            return None
+        slot = self.seq % self.SLOTS
+        seq = self.seq
+        self.seq += 1
+        byte_off = slot * self.MAX_ELEMS * 2
+        args = _MeshAR32Args(
+            src=inp.data_ptr(),
+            out=(ctypes.c_void_p * 8)(*(p + byte_off for p in self.out_ptrs)),
+            rs_inbox=(ctypes.c_void_p * 8)(*self.inbox_ptrs),
+            rs_flags=(ctypes.c_void_p * 8)(*self.rs_flag_ptrs),
+            ag_flags=(ctypes.c_void_p * 8)(*self.ag_flag_ptrs),
+            rank=self.rank,
+            elems=elems,
+            seq=seq,
+        )
+        params = (ctypes.c_void_p * 1)(ctypes.addressof(args))
+        stream = torch.cuda.current_stream(inp.device).cuda_stream
+        rc = self.hip.hipModuleLaunchKernel(self.fn, 32, 1, 1, 512, 1, 1, 0, stream, params, None)
+        self.check_hip(rc, "mesh_ar_bf16_32wg_512")
+        return self.out_buf[slot, :elems].view(inp.shape)
+
+
+def custom_bf16_allreduce(group, input_: torch.Tensor) -> Optional[torch.Tensor]:
+    if not envs.SGLANG_PREFILL_AR_CUSTOM_BF16.get() or group.world_size != 8:
+        return None
+    key = (group.unique_name, input_.device.index)
+    eng = _custom.get(key)
+    if eng is None:
+        try:
+            eng = _CustomMeshAR32(group, input_.device)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("custom 32-CU bf16 AR unavailable (%s); falling back", e)
+            eng = False
+        _custom[key] = eng
+    if eng is False:
+        return None
+    return eng.run(input_)
 
 
 def fly_fp16_allreduce(group, input_: torch.Tensor) -> Optional[torch.Tensor]:
-    """aiter FlyQuickAllReduce, mesh, fp16 wire format, grid SGLANG_PREFILL_AR_FLY_FP16_GRID (built on first use on
-    every rank alike). None if not configured or not available."""
+    """aiter FlyQuickAllReduce, mesh, fp16 wire format, grid SGLANG_PREFILL_AR_FLY_FP16_GRID."""
     grid = int(envs.SGLANG_PREFILL_AR_FLY_FP16_GRID.get())
     if grid <= 0 or input_.dtype not in (torch.bfloat16, torch.float16):
         return None
@@ -127,8 +260,7 @@ def fly_fp16_allreduce(group, input_: torch.Tensor) -> Optional[torch.Tensor]:
 
 
 def run_on_comm_stream(fn: Callable[[torch.Tensor], Optional[torch.Tensor]], input_: torch.Tensor):
-    """``fn(input_)`` on the communication stream, ordered after the caller's stream and before its next work.
-    Returns fn's result (or input_ for an in-place fn that returns None)."""
+    """``fn(input_)`` on the communication stream, ordered after the caller's stream and before its next work."""
     caller = torch.cuda.current_stream(input_.device)
     comm = get_comm_stream(input_.device)
     comm.wait_stream(caller)

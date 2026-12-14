@@ -1145,6 +1145,9 @@ class Envs:
     # bf16) on a grid of this many workgroups instead of the TP group's usual backend (RCCL / custom all-reduce).
     # 0: off. 64 with 32 comm CUs measured best.
     SGLANG_PREFILL_AR_FLY_FP16_GRID = EnvInt(0)
+    # In the stream-split region, use our custom 32-CU (1 CU/SE) bf16 two-shot mesh all-reduce with fp32
+    # accumulation instead of RCCL (tile_ar_bf16_gfx950.hip).
+    SGLANG_PREFILL_AR_CUSTOM_BF16 = EnvBool(False)
     # Smallest extend batch (tokens) the stream split takes. 32768: whole 32K chunks only (half 16384); smaller
     # halves reach GEMM rows a model's tables may not serve well (e.g. bf16 N6144 K2048 at M 8192 picks a FlyDSL
     # tile that fails to launch on gfx950 with the current AITER).
