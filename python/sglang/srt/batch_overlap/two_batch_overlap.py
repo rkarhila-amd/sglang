@@ -1204,6 +1204,9 @@ def model_forward_stream_split(
         if s is not main:
             ev_sw[i].record(s)
             main.wait_event(ev_sw[i])
+    # Drain the HIP/HSA command queue once per 32K chunk (~1 s of GPU work): without RCCL pacing the host,
+    # running 25+ unpaced chunks ahead exhausts ROCm launch resources (hipErrorLaunchOutOfResources / 701).
+    main.synchronize()
     # the parent batch's DP buffer lengths again (the next batch may be unsplit)
     for k, v in dp_saved.items():
         setattr(_dpw, k, v)
