@@ -128,6 +128,12 @@ class _MeshAR32Args(ctypes.Structure):
     ]
 
 
+class _HipIpcMemHandle(ctypes.Structure):
+    # hipIpcMemHandle_t is a 64-byte struct passed BY VALUE to hipIpcOpenMemHandle (a ctypes c_char*64 array
+    # would decay to a pointer!).
+    _fields_ = [("reserved", ctypes.c_char * 64)]
+
+
 class _CustomMeshAR32:
     """Multi-process 8-GPU IPC wrapper for tile_ar_bf16_gfx950.hip (32 WGs x 512 threads, exact fp32 sum)."""
 
@@ -142,8 +148,9 @@ class _CustomMeshAR32:
         self.device = device
         self.hip = hip_lib()
         self.check_hip = check_hip
-        self.hip.hipIpcGetMemHandle.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
-        self.hip.hipIpcOpenMemHandle.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_char * 64, ctypes.c_uint]
+        self.hip.hipIpcGetMemHandle.argtypes = [ctypes.POINTER(_HipIpcMemHandle), ctypes.c_void_p]
+        self.hip.hipIpcOpenMemHandle.argtypes = [ctypes.POINTER(ctypes.c_void_p), _HipIpcMemHandle, ctypes.c_uint]
+        self.hip.hipModuleLaunchKernel.argtypes = [ctypes.c_void_p] + [ctypes.c_uint] * 7 + [ctypes.c_void_p] * 3
 
         src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tile_ar_bf16_gfx950.hip")
         self.mod = build_gfx950_module(src, "sglang_mesh_ar32_")
@@ -165,16 +172,17 @@ class _CustomMeshAR32:
                     self.MAX_ELEMS, self.SLOTS)
 
     def _exchange_ipc(self, group, tensor: torch.Tensor) -> list[int]:
-        raw = (ctypes.c_char * 64)()
-        self.check_hip(self.hip.hipIpcGetMemHandle(raw, ctypes.c_void_p(tensor.data_ptr())), "hipIpcGetMemHandle")
+        raw = _HipIpcMemHandle()
+        self.check_hip(self.hip.hipIpcGetMemHandle(ctypes.byref(raw), ctypes.c_void_p(tensor.data_ptr())), "hipIpcGetMemHandle")
         handles = [None] * 8
-        dist.all_gather_object(handles, bytes(raw), group=group.cpu_group)
+        dist.all_gather_object(handles, bytes(raw.reserved), group=group.cpu_group)
         ptrs = []
         for p, hb in enumerate(handles):
             if p == self.rank:
                 ptrs.append(tensor.data_ptr())
             else:
-                h = (ctypes.c_char * 64).from_buffer_copy(hb)
+                h = _HipIpcMemHandle()
+                ctypes.memmove(ctypes.byref(h), hb, 64)
                 ptr = ctypes.c_void_p()
                 # hipIpcMemLazyEnablePeerAccess = 1
                 self.check_hip(self.hip.hipIpcOpenMemHandle(ctypes.byref(ptr), h, 1), f"hipIpcOpenMemHandle peer {p}")
