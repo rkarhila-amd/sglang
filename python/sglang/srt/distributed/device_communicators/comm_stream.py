@@ -134,6 +134,18 @@ class _HipIpcMemHandle(ctypes.Structure):
     _fields_ = [("reserved", ctypes.c_char * 64)]
 
 
+class _CudaRawView:
+    """Zero-copy __cuda_array_interface__ view of a raw hipMalloc pointer as uint16 (then .view(bfloat16))."""
+
+    def __init__(self, ptr: int, shape: tuple[int, ...]):
+        self.__cuda_array_interface__ = {
+            "shape": shape,
+            "typestr": "|u2",
+            "data": (ptr, False),
+            "version": 3,
+        }
+
+
 class _CustomMeshAR32:
     """Multi-process 8-GPU IPC wrapper for tile_ar_bf16_gfx950.hip (32 WGs x 512 threads, exact fp32 sum)."""
 
@@ -148,6 +160,8 @@ class _CustomMeshAR32:
         self.device = device
         self.hip = hip_lib()
         self.check_hip = check_hip
+        self.hip.hipMalloc.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_size_t]
+        self.hip.hipMemset.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_size_t]
         self.hip.hipIpcGetMemHandle.argtypes = [ctypes.POINTER(_HipIpcMemHandle), ctypes.c_void_p]
         self.hip.hipIpcOpenMemHandle.argtypes = [ctypes.POINTER(ctypes.c_void_p), _HipIpcMemHandle, ctypes.c_uint]
         self.hip.hipModuleLaunchKernel.argtypes = [ctypes.c_void_p] + [ctypes.c_uint] * 7 + [ctypes.c_void_p] * 3
@@ -156,30 +170,43 @@ class _CustomMeshAR32:
         self.mod = build_gfx950_module(src, "sglang_mesh_ar32_")
         self.fn = HipKernel(self.mod, "mesh_ar_bf16_32wg_512").fn
 
-        # Local buffers (out_buf has SLOTS=4 independent halves so in-flight ARs never alias consumer reads)
-        self.out_buf = torch.empty((self.SLOTS, self.MAX_ELEMS), dtype=torch.bfloat16, device=device)
-        self.rs_inbox = torch.empty(self.MAX_ELEMS, dtype=torch.bfloat16, device=device)
-        self.rs_flags = torch.zeros(32 * 8, dtype=torch.int32, device=device)
-        self.ag_flags = torch.zeros(32 * 8, dtype=torch.int32, device=device)
-        torch.cuda.synchronize(device)
+        # Single contiguous hipMalloc block per rank (raw hipMalloc base pointer, guaranteed IPC-exportable):
+        #   [0, out_bytes):                        out_buf  (SLOTS x MAX_ELEMS bf16)
+        #   [out_bytes, out_bytes + inbox_bytes):  rs_inbox (MAX_ELEMS bf16)
+        #   [flags_off, flags_off + 1024):         rs_flags (32 x 8 int32)
+        #   [flags_off + 1024, flags_off + 2048):  ag_flags (32 x 8 int32)
+        out_bytes = self.SLOTS * self.MAX_ELEMS * 2
+        inbox_bytes = self.MAX_ELEMS * 2
+        flag_bytes = 32 * 8 * 4
+        total_bytes = out_bytes + inbox_bytes + 2 * flag_bytes
 
-        self.out_ptrs = self._exchange_ipc(group, self.out_buf)
-        self.inbox_ptrs = self._exchange_ipc(group, self.rs_inbox)
-        self.rs_flag_ptrs = self._exchange_ipc(group, self.rs_flags)
-        self.ag_flag_ptrs = self._exchange_ipc(group, self.ag_flags)
+        base = ctypes.c_void_p()
+        with torch.cuda.device(device):
+            self.check_hip(self.hip.hipMalloc(ctypes.byref(base), total_bytes), "hipMalloc")
+            self.check_hip(self.hip.hipMemset(base, 0, total_bytes), "hipMemset")
+            torch.cuda.synchronize(device)
+        self._base_ptr = base.value
+        self._out_view = _CudaRawView(self._base_ptr, (self.SLOTS, self.MAX_ELEMS))
+        self.out_buf = torch.as_tensor(self._out_view, device=device).view(torch.bfloat16)
+
+        base_ptrs = self._exchange_ipc(group, self._base_ptr)
+        self.out_ptrs = base_ptrs
+        self.inbox_ptrs = [p + out_bytes for p in base_ptrs]
+        self.rs_flag_ptrs = [p + out_bytes + inbox_bytes for p in base_ptrs]
+        self.ag_flag_ptrs = [p + out_bytes + inbox_bytes + flag_bytes for p in base_ptrs]
         self.seq = 1
         logger.info("prefill all-reduce: custom 32-CU bf16 mesh (fp32 sum), max %d elems x %d slots",
                     self.MAX_ELEMS, self.SLOTS)
 
-    def _exchange_ipc(self, group, tensor: torch.Tensor) -> list[int]:
+    def _exchange_ipc(self, group, base_ptr: int) -> list[int]:
         raw = _HipIpcMemHandle()
-        self.check_hip(self.hip.hipIpcGetMemHandle(ctypes.byref(raw), ctypes.c_void_p(tensor.data_ptr())), "hipIpcGetMemHandle")
+        self.check_hip(self.hip.hipIpcGetMemHandle(ctypes.byref(raw), ctypes.c_void_p(base_ptr)), "hipIpcGetMemHandle")
         handles = [None] * 8
         dist.all_gather_object(handles, bytes(raw.reserved), group=group.cpu_group)
         ptrs = []
         for p, hb in enumerate(handles):
             if p == self.rank:
-                ptrs.append(tensor.data_ptr())
+                ptrs.append(base_ptr)
             else:
                 h = _HipIpcMemHandle()
                 ctypes.memmove(ctypes.byref(h), hb, 64)
