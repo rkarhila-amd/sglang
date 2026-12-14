@@ -36,6 +36,7 @@ def _partials(
     KBH: tl.constexpr,
     VBH: tl.constexpr,
     KVH: tl.constexpr,
+    GQA: tl.constexpr,
     KS,
     VS,
     SCALE: tl.constexpr,
@@ -54,8 +55,8 @@ def _partials(
     r = tl.arange(0, BM)
     d = tl.arange(0, 128)
     col = tl.arange(0, BN)
-    qr = qb * (BM // 8) + r // 8
-    qh = kvh * 8 + r % 8
+    qr = qb * (BM // GQA) + r // GQA
+    qh = kvh * GQA + r % GQA
     valid_q = qr < qlen
     qrow = qstart + qr
     q = tl.load(
@@ -63,10 +64,10 @@ def _partials(
         valid_q[:, None],
         other=0.0,
     )
-    # Keep only tiles that can intersect any row's inclusive2048-token window.
+    # Keep only tiles that can intersect any row's inclusive window.
     first = 0
     if WINDOW > 0:
-        first = tl.maximum(0, prefix + qb * (BM // 8) - WINDOW) // BN
+        first = tl.maximum(0, prefix + qb * (BM // GQA) - WINDOW) // BN
     stop = tl.cdiv(prefix, BN)
     per = tl.cdiv(tl.maximum(stop - first, 0), SPLITS)
     begin = first + split * per
@@ -121,14 +122,23 @@ def _partials(
         denom = denom * alpha + tl.sum(probability, 1)
         accum = accum * alpha[:, None] + tl.dot(probability.to(v.dtype), v)
         maximum = new_max
-    index = (qrow * (8 * KVH) + qh) * SPLITS + split
+    index = (qrow * (GQA * KVH) + qh) * SPLITS + split
     tl.store(MAXIMUM + index, maximum, valid_q)
     tl.store(DENOM + index, denom, valid_q)
     tl.store(PART + index[:, None] * 128 + d[None, :], accum, valid_q[:, None])
 
 
 @triton.jit
-def _reduce(PART, MAXIMUM, DENOM, OUT, SPLITS: tl.constexpr):
+def _reduce(
+    PART,
+    MAXIMUM,
+    DENOM,
+    OUT,
+    SINKS,
+    SPLITS: tl.constexpr,
+    HEAD_NUM: tl.constexpr,
+    HAS_SINKS: tl.constexpr,
+):
     row = tl.program_id(0)
     s = tl.arange(0, SPLITS)
     d = tl.arange(0, 128)
@@ -136,9 +146,16 @@ def _reduce(PART, MAXIMUM, DENOM, OUT, SPLITS: tl.constexpr):
     maximum = tl.load(MAXIMUM + ix)
     denom = tl.load(DENOM + ix)
     overall = tl.max(tl.where(denom > 0, maximum, float("-inf")), 0)
+    if HAS_SINKS:
+        sink_log2 = (
+            tl.load(SINKS + (row % HEAD_NUM)).to(tl.float32) * 1.4426950408889634
+        )
+        overall = tl.maximum(overall, sink_log2)
     overall = tl.where(overall > float("-inf"), overall, 0.0)
     weight = tl.where(denom > 0, tl.exp2(maximum - overall), 0.0)
     total = tl.sum(denom * weight, 0)
+    if HAS_SINKS:
+        total = total + tl.exp2(sink_log2 - overall)
     part = tl.load(PART + ix[:, None] * 128 + d[None, :])
     answer = tl.sum(part * weight[:, None], 0) / tl.maximum(total, 1e-20)
     tl.store(OUT + row * 128 + d, answer)
@@ -163,12 +180,17 @@ def dflash_block_splitkv(
     window_left=2048,
     block_m=16,
     block_n=128,
+    sinks=None,
 ):
     kvh = ke.shape[1]
+    head_num = q.shape[1]
+    gqa = head_num // kvh if kvh > 0 else 0
     if not (
         q.dtype == ke.dtype == ve.dtype == torch.bfloat16
         and kvh in (1, 2)
-        and q.shape[1:] == (8 * kvh, 128)
+        and gqa in (8, 16)
+        and head_num == gqa * kvh
+        and q.shape[2] == 128
         and ke.shape == ve.shape == (q.shape[0], kvh, 128)
         and kb.dtype == vb.dtype == torch.float8_e4m3fn
         and kb.ndim == vb.ndim == 3
@@ -177,13 +199,15 @@ def dflash_block_splitkv(
         and cuk.numel() == cuq.numel()
         and splits in (8, 16, 32)
         and block_m in (16, 32, 64)
+        and block_m >= gqa
         and block_n in (64, 128)
         and all(t.stride(-1) == 1 for t in (q, ke, ve, kb, vb))
+        and (sinks is None or (sinks.ndim == 1 and sinks.shape[0] == head_num))
     ):
         raise ValueError(
-            "DFlash split-KV requires flat 8Q/8 heads per KV head/1-2 KV/HD128 mixed BF16/FP8 tensors"
+            "DFlash split-KV requires flat 8Q/(8 or 16) heads per KV head/1-2 KV/HD128 mixed BF16/FP8 tensors"
         )
-    rows = q.shape[0] * q.shape[1]
+    rows = q.shape[0] * head_num
     part = torch.empty((rows, splits, 128), device=q.device, dtype=torch.float32)
     maximum = torch.empty((rows, splits), device=q.device, dtype=torch.float32)
     denom = torch.empty_like(maximum)
@@ -191,7 +215,7 @@ def dflash_block_splitkv(
         out = torch.empty(q.shape, device=q.device, dtype=q.dtype)
     if out.shape != q.shape or out.dtype != q.dtype or not out.is_contiguous():
         raise ValueError("Output must be contiguous BF16 with the query shape")
-    _partials[(64 // block_m, cuq.numel() - 1, kvh * splits)](
+    _partials[((8 * gqa) // block_m, cuq.numel() - 1, kvh * splits)](
         q,
         ke,
         ve,
@@ -214,6 +238,7 @@ def dflash_block_splitkv(
         kb.stride(1),
         vb.stride(1),
         kvh,
+        gqa,
         kscale,
         vscale,
         softmax_scale,
@@ -226,5 +251,15 @@ def dflash_block_splitkv(
         num_stages=1,
         matrix_instr_nonkdim=16,
     )
-    _reduce[(rows,)](part, maximum, denom, out, splits, num_warps=4)
+    _reduce[(rows,)](
+        part,
+        maximum,
+        denom,
+        out,
+        sinks if sinks is not None else out,
+        splits,
+        head_num,
+        sinks is not None,
+        num_warps=4,
+    )
     return out
