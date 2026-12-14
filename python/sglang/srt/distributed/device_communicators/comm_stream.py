@@ -20,6 +20,7 @@ logger = logging.getLogger(__name__)
 
 _comm_streams = {}
 _comp_streams = {}
+_comm_events = {}
 _active = 0
 _fly = {}
 _custom = {}
@@ -295,14 +296,25 @@ def fly_fp16_allreduce(group, input_: torch.Tensor) -> Optional[torch.Tensor]:
 
 
 def run_on_comm_stream(fn: Callable[[torch.Tensor], Optional[torch.Tensor]], input_: torch.Tensor):
-    """``fn(input_)`` on the communication stream, ordered after the caller's stream and before its next work."""
-    caller = torch.cuda.current_stream(input_.device)
-    comm = get_comm_stream(input_.device)
-    comm.wait_stream(caller)
+    """``fn(input_)`` on the communication stream, ordered after the caller's stream and before its next work.
+    Reuses two preallocated CUDA/HIP events per device instead of calling wait_stream (which allocates a new
+    hipEvent / HSA signal on every call and can exhaust HSA signals over long 1M prefills)."""
+    dev = input_.device
+    key = dev.index if dev.index is not None else torch.cuda.current_device()
+    evs = _comm_events.get(key)
+    if evs is None:
+        with torch.cuda.device(key):
+            evs = _comm_events[key] = (torch.cuda.Event(), torch.cuda.Event())
+    ev_in, ev_out = evs
+    caller = torch.cuda.current_stream(dev)
+    comm = get_comm_stream(dev)
+    ev_in.record(caller)
+    comm.wait_event(ev_in)
     with torch.cuda.stream(comm):
         out = fn(input_)
     result = input_ if out is None else out
-    caller.wait_stream(comm)
+    ev_out.record(comm)
+    caller.wait_event(ev_out)
     input_.record_stream(comm)
     if result is not input_:
         result.record_stream(caller)
