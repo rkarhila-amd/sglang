@@ -150,7 +150,7 @@ class _CudaRawView:
 class _CustomMeshAR32:
     """Multi-process 8-GPU IPC wrapper for tile_ar_bf16_gfx950.hip (32 WGs x 512 threads, exact fp32 sum)."""
 
-    SLOTS = 4
+    SLOTS = 2
     MAX_ELEMS = 16384 * 6144  # one 16K half of a 32K chunk
 
     def __init__(self, group, device: torch.device):
