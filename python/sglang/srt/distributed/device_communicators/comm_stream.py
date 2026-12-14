@@ -129,9 +129,9 @@ class _MeshAR32Args(ctypes.Structure):
 
 
 class _HipIpcMemHandle(ctypes.Structure):
-    # hipIpcMemHandle_t is a 64-byte struct passed BY VALUE to hipIpcOpenMemHandle (a ctypes c_char*64 array
-    # would decay to a pointer!).
-    _fields_ = [("reserved", ctypes.c_char * 64)]
+    # hipIpcMemHandle_t is a 64-byte struct passed BY VALUE to hipIpcOpenMemHandle.
+    # Use c_ubyte (not c_char, which truncates at the first NUL byte in Python ctypes!).
+    _fields_ = [("reserved", ctypes.c_ubyte * 64)]
 
 
 class _CudaRawView:
