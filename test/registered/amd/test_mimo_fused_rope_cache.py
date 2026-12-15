@@ -165,6 +165,33 @@ class TestMiMoFusedRopeCache(CustomTestCase):
                         )
                     )
 
+    def test_fp8_cache(self):
+        # fp8 e4m3fn K/V cache with non-unit scales: the cache holds K / k_scale and V / v_scale in fp8
+        for m in (1, 8, 32, 128):
+            q, k, v, positions, rotary, args = self._case(m)
+            args["key_cache"] = args["key_cache"].to(torch.float8_e4m3fn)
+            args["value_cache"] = args["value_cache"].to(torch.float8_e4m3fn)
+            args["k_scale"] = torch.full((), 0.5, device="cuda")
+            args["v_scale"] = torch.full((), 2.0, device="cuda")
+            q_expected, k_expected, v_expected = _reference(
+                q, k, v, positions, rotary.cos_sin_cache, 0.612
+            )
+            self.assertTrue(
+                try_mimo_fused_rope_cache(
+                    q.view(m, -1), k.view(m, -1), v.view(m, -1), positions, rotary,
+                    0.612, args,
+                )
+            )
+            slots = args["slot_mapping"]
+            k_cached = self._cached(args["key_cache"], slots).float() * 0.5
+            v_cached = self._cached(args["value_cache"], slots).float() * 2.0
+            k_ref = (k_expected.float() / 0.5).to(torch.float8_e4m3fn).float() * 0.5
+            v_ref = (v_expected.float() / 2.0).to(torch.float8_e4m3fn).float() * 2.0
+            # one e4m3 step apart at most (the kernel converts from fp32, the reference from bf16)
+            torch.testing.assert_close(k_cached, k_ref, rtol=0.13, atol=0.01)
+            torch.testing.assert_close(v_cached, v_ref, rtol=0.13, atol=0.02)
+            torch.testing.assert_close(q.float(), q_expected.float(), rtol=0, atol=1e-2)
+
     def test_graph_replay(self):
         q, k, v, positions, rotary, args = self._case(120, shuffle_cache=True)
         graph = torch.cuda.CUDAGraph()

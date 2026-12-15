@@ -805,7 +805,7 @@ class MiMoV2Attention(nn.Module):
     ):
         """q, k, v and whether the attention call must still write K/V. With
         SGLANG_ROCM_MIMO_FUSED_FRONT=1 (gfx950, decode / DFLASH verify, M <= 128, bf16
-        KV) RoPE, the V scale and the K/V cache insert run as one kernel (#44272)."""
+        or fp8 e4m3fn KV) RoPE, the V scale and the K/V cache insert run as one kernel (#44272)."""
         if qkv is None:
             qkv, _ = self.qkv_proj(hidden_states)
         q, k, v = qkv.split([self.q_size, self.k_size, self.v_size], dim=-1)
