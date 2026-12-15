@@ -1099,14 +1099,20 @@ def model_forward_stream_split(
     unmasked_streams = (main, side)
     masked_streams = (comp_a, comp_b)
     prev_stream = [main, main]
-    ev_pool = _stream_split_events.get(main.device)
-    if ev_pool is None:
+    ev_ring = _stream_split_events.get(main.device)
+    if ev_ring is None:
         with torch.cuda.device(main.device):
-            ev_pool = _stream_split_events[main.device] = (
-                torch.cuda.Event(), torch.cuda.Event(), torch.cuda.Event()
-            )
-    ev_attn_a, ev_sw0, ev_sw1 = ev_pool
-    ev_sw = (ev_sw0, ev_sw1)
+            # 128 triples (> 70 layers) so no hipEvent is re-recorded while a prior wait is still in flight on ROCm
+            ev_ring = _stream_split_events[main.device] = [
+                [(torch.cuda.Event(), torch.cuda.Event(), torch.cuda.Event()) for _ in range(128)],
+                0,
+            ]
+    ev_triples, ev_idx = ev_ring
+    def _next_ev():
+        nonlocal ev_idx
+        t = ev_triples[ev_idx]
+        ev_idx = (ev_idx + 1) % 128
+        return t
     from sglang.srt.layers.aux_hidden_states import AuxHiddenStatePacker
 
     capture_indices = set(capture_indices)
@@ -1137,6 +1143,8 @@ def model_forward_stream_split(
             can_two_phase = hasattr(layer, "attn_boundary") and hasattr(layer, "ffn_boundary") and hasattr(layer, "self_attn") and hasattr(layer, "mlp")
 
             if can_two_phase:
+                ev_attn_a, ev_sw0, ev_sw1 = _next_ev()
+                ev_sw = (ev_sw0, ev_sw1)
                 # Phase 1: Attention (writes KV cache + o_proj) then immediately issue AR1 on comm_stream.
                 # Half B waits for half A's self_attn (NOT AR1_A), so self_attn_B overlaps AR1_A.
                 for i, part in enumerate(parts):
@@ -1200,10 +1208,13 @@ def model_forward_stream_split(
                         if i == 0:
                             done_a = torch.cuda.Event()
                             done_a.record(s)
+    _, ev_end0, ev_end1 = _next_ev()
+    ev_end = (ev_end0, ev_end1)
     for i, s in enumerate(prev_stream):
         if s is not main:
-            ev_sw[i].record(s)
-            main.wait_event(ev_sw[i])
+            ev_end[i].record(s)
+            main.wait_event(ev_end[i])
+    ev_ring[1] = ev_idx
     # Keep raw HIP VRAM headroom (>= 2 GB) for ROCm/NCCL kernel scratch: multi-stream PyTorch caching
     # allocator pools can otherwise reserve all remaining VRAM (Available Free mem: 0 MB -> HSA_STATUS_ERROR_OUT_OF_RESOURCES).
     if torch.cuda.mem_get_info(main.device)[0] < (2 << 30):

@@ -21,6 +21,7 @@ logger = logging.getLogger(__name__)
 _comm_streams = {}
 _comp_streams = {}
 _comm_events = {}
+_COMM_EV_RING = 512  # > 4 * 70 layers = 280 ARs/chunk; prevents ROCm hipEvent reuse while in flight
 _active = 0
 _fly = {}
 _custom = {}
@@ -150,7 +151,7 @@ class _CudaRawView:
 class _CustomMeshAR32:
     """Multi-process 8-GPU IPC wrapper for tile_ar_bf16_gfx950.hip (32 WGs x 512 threads, exact fp32 sum)."""
 
-    SLOTS = 2
+    SLOTS = 4
     MAX_ELEMS = 16384 * 6144  # one 16K half of a 32K chunk
 
     def __init__(self, group, device: torch.device):
@@ -315,15 +316,21 @@ def fly_fp16_allreduce(group, input_: torch.Tensor) -> Optional[torch.Tensor]:
 
 def run_on_comm_stream(fn: Callable[[torch.Tensor], Optional[torch.Tensor]], input_: torch.Tensor):
     """``fn(input_)`` on the communication stream, ordered after the caller's stream and before its next work.
-    Reuses two preallocated CUDA/HIP events per device instead of calling wait_stream (which allocates a new
-    hipEvent / HSA signal on every call and can exhaust HSA signals over long 1M prefills)."""
+    Uses a fixed ring of preallocated CUDA/HIP events per device: avoids both HSA-signal exhaustion (from
+    allocating a new event per call) and ROCm hipEvent reuse deadlocks (recording an event while a prior
+    hipStreamWaitEvent on the same event is still in flight on the GPU)."""
     dev = input_.device
     key = dev.index if dev.index is not None else torch.cuda.current_device()
-    evs = _comm_events.get(key)
-    if evs is None:
+    ring = _comm_events.get(key)
+    if ring is None:
         with torch.cuda.device(key):
-            evs = _comm_events[key] = (torch.cuda.Event(), torch.cuda.Event())
-    ev_in, ev_out = evs
+            ring = _comm_events[key] = [
+                [(torch.cuda.Event(), torch.cuda.Event()) for _ in range(_COMM_EV_RING)],
+                0,
+            ]
+    pairs, idx = ring
+    ev_in, ev_out = pairs[idx]
+    ring[1] = (idx + 1) % _COMM_EV_RING
     caller = torch.cuda.current_stream(dev)
     comm = get_comm_stream(dev)
     ev_in.record(caller)
