@@ -1035,7 +1035,7 @@ def extend_attention_fwd(
         and 1 <= batch_size <= 64
         and Lq == Lk == Lv == 128
         and k_extend.shape[1] in (1, 2)
-        and head_num == 8 * k_extend.shape[1]
+        and head_num in (8 * k_extend.shape[1], 16 * k_extend.shape[1])
         and max_len_extend == 8
         and q_extend.shape[0] == batch_size * 8
         and not is_causal
@@ -1043,9 +1043,10 @@ def extend_attention_fwd(
         and q_extend.dtype == k_extend.dtype == v_extend.dtype == torch.bfloat16
         and k_buffer.dtype == v_buffer.dtype == torch.float8_e4m3fn
         and k_buffer.ndim == v_buffer.ndim == 3
+        and (page_size == 1 or (k_buffer.is_contiguous() and v_buffer.is_contiguous()))
         and o_extend.is_contiguous()
         and custom_mask is None
-        and sinks is None
+        and (sinks is None or (sinks.ndim == 1 and sinks.shape[0] == head_num))
         and logit_cap <= 0
         and xai_temperature_len <= 0
         and score_mod is None
@@ -1064,8 +1065,11 @@ def extend_attention_fwd(
                 sliding_window_size,
                 k_buffer.data_ptr(),
             )
+        gqa = head_num // k_extend.shape[1]
         # gfx1250, 1 KV head (TP8), 2048-token window, from 16 requests: one 64-row tile per request (8 tokens x
         # 8 heads, KV read once), 64-key tiles, 8 splits; faster than the default split-KV launch at these batches.
+        # For GQA=16 (MiMo-V2.6 DFLASH, 1024-token window, 1 KV head): block_m=64 packs 4 query tokens x 16 heads
+        # (2 programs per request, reading KV twice instead of 8x), block_n=64, splits=8..16.
         wide = _is_gfx1250 and k_extend.shape[1] == 1 and batch_size >= 16
         dflash_block_splitkv(
             q_extend,
@@ -1079,12 +1083,13 @@ def extend_attention_fwd(
             kscale=k_scale,
             vscale=v_scale,
             softmax_scale=sm_scale,
-            splits=8 if k_extend.shape[1] == 2 or wide else 16,
+            splits=8 if (k_extend.shape[1] == 2 or wide or (gqa == 16 and batch_size >= 8)) else 16,
             pv_bf16=True,
             out=o_extend,
             window_left=sliding_window_size,
-            block_m=64 if wide else 16,
-            block_n=64 if wide else 128,
+            block_m=64 if (wide or gqa == 16) else 16,
+            block_n=64 if (wide or gqa == 16) else 128,
+            sinks=sinks,
         )
         return
 
