@@ -91,6 +91,7 @@ from sglang.srt.layers.attention.fused_set_kv_buffer import (
 )
 from sglang.srt.layers.utils import PPMissingLayer, get_layer_id
 from sglang.srt.layers.utils.common import add_prefix
+from sglang.srt.utils import is_gfx95_supported as _is_gfx95_supported_fn
 from sglang.srt.layers.utils.layer_list import make_pp_layers
 from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
@@ -129,6 +130,11 @@ logger = logging.getLogger(__name__)
 # fp32 weight moves router logits by up to ~1e-4, enough to reorder near-tied
 # experts so generations are not bit-identical to the cublas path, and the
 # cached weight split rejects online weight updates.
+def _rows(hidden_states) -> int:
+    """Rows of a layer input: a tensor, or the (fp8, scale) pair of a fused RMSNorm + FP8 group quant."""
+    return (hidden_states[0] if isinstance(hidden_states, tuple) else hidden_states).shape[0]
+
+
 _MIMO_V2_ROUTER_HPC_GEMM_MIN_M = {
     # MiMo-V2.5-Flash: 4096 hidden size, 256 routed experts.
     (4096, 256): 8,
@@ -847,7 +853,7 @@ class MiMoV2Attention(nn.Module):
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
     ):
-        if hidden_states.shape[0] == 0:
+        if _rows(hidden_states) == 0:
             return hidden_states, forward_batch, None
         q, k, v, save_kv_cache = self._prepare_qkv(
             positions, hidden_states, forward_batch
@@ -901,7 +907,7 @@ class MiMoV2Attention(nn.Module):
     ) -> torch.Tensor:
         if (
             forward_batch.forward_mode.is_target_verify()
-            and hidden_states.shape[0] > 0
+            and _rows(hidden_states) > 0
             and isinstance(self.rotary_emb, RotaryEmbedding)
             and not torch.compiler.is_compiling()
         ):
@@ -1037,6 +1043,29 @@ class MiMoV2DecoderLayer(nn.Module):
             (attn, self.input_layernorm, {"fusions": fusions}),
             (ffn, self.post_attention_layernorm, {"fusions": fusions}),
         )
+        # gfx950 + aiter with a block-scale FP8 qkv_proj: fuse input RMSNorm + FP8 1x128 group quant when
+        # M > 16 (at M <= 16 smallm_fp8_blockscale fuses quant into the GEMM and prefers bf16) and layer_id >= 2
+        # (layer 1 gathers scattered rows from dense layer 0 via pynccl all_gather, which does not accept fp8).
+        self._attn_quant_format = "pending"
+
+    def _attn_input_quant_format(self) -> str:
+        fmt = self._attn_quant_format
+        if fmt != "pending":
+            return fmt
+        fmt = ""
+        if (
+            self.layer_id >= 2
+            and not self.attn_boundary.input_on_attn_tp_slices
+            and _is_gfx95_supported_fn()
+            and envs.SGLANG_USE_AITER.get()
+        ):
+            from sglang.srt.models.deepseek_common.utils import _is_block_scale_fp8
+
+            proj = getattr(self.self_attn, "qkv_proj", None)
+            if proj is not None and _is_block_scale_fp8(proj):
+                fmt = "fp8"
+        self._attn_quant_format = fmt
+        return fmt
 
     @classmethod
     def stage_facts(cls, config, layer_id: int):
@@ -1059,13 +1088,15 @@ class MiMoV2DecoderLayer(nn.Module):
         captured_last_layer_outputs: Optional[AuxHiddenStateAccumulator] = None,
     ) -> torch.Tensor:
         # Self Attention
+        qfmt = self._attn_input_quant_format() if positions.shape[0] > 16 else ""
         hidden_states = self.attn_boundary.prepare(
             hidden_states,
             forward_batch,
             capture_gathered=captured_last_layer_outputs,
+            **(dict(quant_format=qfmt) if qfmt else {}),
         )
 
-        if hidden_states.shape[0] != 0:
+        if _rows(hidden_states) != 0:
             hidden_states = self.self_attn(
                 positions=positions,
                 hidden_states=hidden_states,
