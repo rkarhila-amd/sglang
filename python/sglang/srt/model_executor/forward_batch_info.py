@@ -2094,6 +2094,26 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                 self.global_late_layer_num_tokens_cpu = late_rows
                 self.global_late_layer_tail_graph_compatible = all(tail_graph_votes)
 
+        if (
+            envs.SGLANG_MIMO_PREFILL_STREAM_SPLIT.get()
+            and self.tbo_split_seq_index is None
+            and not model_runner.is_draft_worker
+            and self.forward_mode == ForwardMode.EXTEND
+            and self.extend_seq_lens_cpu is not None
+            and len(self.extend_seq_lens_cpu) == 1
+            and sum(self.extend_seq_lens_cpu) == int(envs.SGLANG_MIMO_PREFILL_SPLIT_MIN_TOKENS.get())
+            and type(model_runner.attn_backend).__name__ == "TboAttnBackend"
+        ):
+            # Stream-parallel prefill (MiMo-V2): split large extend batches into two halves, every rank alike
+            # (same batch, same rule). The global TBO flag stays off, so decode is never split.
+            from sglang.srt.batch_overlap.two_batch_overlap import compute_split_seq_index
+
+            self.tbo_split_seq_index = compute_split_seq_index(
+                forward_mode=self.forward_mode,
+                num_tokens=sum(self.extend_seq_lens_cpu),
+                extend_lens=self.extend_seq_lens_cpu,
+                token_num_per_seq=None,
+            )
         TboForwardBatchPreparer.prepare(
             batch=self, is_draft_worker=model_runner.is_draft_worker
         )

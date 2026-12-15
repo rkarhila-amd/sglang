@@ -24,7 +24,11 @@ import torch.nn.functional as F
 from torch import nn
 
 from sglang.kernels.ops.gemm.bf16_fp32 import linear_bf16_fp32
-from sglang.srt.batch_overlap.two_batch_overlap import model_forward_stages
+from sglang.kernels.ops.gemm.router_bf16_fp32_gfx950 import try_router_bf16_fp32
+from sglang.srt.batch_overlap.two_batch_overlap import (
+    model_forward_stages,
+    model_forward_stream_split,
+)
 from sglang.srt.configs.model_config import get_mimo_v2_fused_qkv_expected_tp_size
 from sglang.srt.distributed.utils import get_group_rank_size
 from sglang.srt.environ import envs
@@ -410,6 +414,21 @@ class MoEGate(nn.Module):
         )
 
     def forward(self, hidden_states):
+        if (
+            envs.SGLANG_MIMO_ROUTER_SMALLM.get()
+            and self.dtype == torch.float32
+            and self.weight.dtype == torch.float32
+            and self.weight.ndim == 2
+            and self.weight.shape[0] == 384
+            and hidden_states.is_cuda
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.ndim == 2
+            and hidden_states.is_contiguous()
+            and hidden_states.shape[0] <= 32
+        ):
+            out = try_router_bf16_fp32(hidden_states, self.weight)
+            if out is not None:
+                return out
         if self.hpc_kernel_min_m is not None:
             return linear_bf16_fp32(
                 hidden_states,
@@ -1224,23 +1243,50 @@ class MiMoV2Model(nn.Module):
             )
 
         aux_hidden_states = AuxHiddenStatePacker(len(self.layers_to_capture))
-        if forward_batch.can_run_tbo and not self.layers_to_capture:
+        stream_split = (
+            envs.SGLANG_MIMO_PREFILL_STREAM_SPLIT.get()
+            and forward_batch.can_run_tbo
+            and forward_batch.forward_mode.is_extend()
+            and not forward_batch.forward_mode.is_target_verify()
+        )
+        if forward_batch.can_run_tbo and (not self.layers_to_capture or stream_split):
             tbo_start_layer = self.start_layer
             tbo_end_layer = self.end_layer
 
             # skip first layer for TBO when starting from layer 0
             if self.start_layer == 0:
                 layer = self.layers[0]
-                hidden_states = layer(positions, hidden_states, forward_batch)
+                hidden_states = layer(
+                    positions,
+                    hidden_states,
+                    forward_batch,
+                    captured_last_layer_outputs=aux_hidden_states
+                    if 0 in self.layers_to_capture
+                    else None,
+                )
                 tbo_start_layer = tbo_start_layer + 1
 
-            hidden_states = model_forward_stages(
-                layers=self.layers[tbo_start_layer:tbo_end_layer],
-                enable_tbo=True,
-                positions=positions,
-                forward_batch=forward_batch,
-                hidden_states=hidden_states,
-            )
+            if stream_split:
+                hidden_states = model_forward_stream_split(
+                    layers=self.layers[tbo_start_layer:tbo_end_layer],
+                    positions=positions,
+                    forward_batch=forward_batch,
+                    hidden_states=hidden_states,
+                    capture_indices=[
+                        i - tbo_start_layer
+                        for i in self.layers_to_capture
+                        if tbo_start_layer <= i < tbo_end_layer
+                    ],
+                    aux_packer=aux_hidden_states,
+                )
+            else:
+                hidden_states = model_forward_stages(
+                    layers=self.layers[tbo_start_layer:tbo_end_layer],
+                    enable_tbo=True,
+                    positions=positions,
+                    forward_batch=forward_batch,
+                    hidden_states=hidden_states,
+                )
         else:
             for i in range(self.start_layer, self.end_layer):
                 layer = self.layers[i]

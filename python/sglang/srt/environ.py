@@ -1131,6 +1131,27 @@ class Envs:
     SGLANG_USE_AITER = EnvBool(False)
     # MiMo-V2.6 on gfx950: fused RoPE + V scale + bf16 KV-cache insert (decode and DFLASH verify, M <= 128).
     SGLANG_ROCM_MIMO_FUSED_FRONT = EnvBool(False)
+    # MiMo-V2.6 on gfx950: small-M bf16 x fp32 router GEMV in MoEGate (M <= 32).
+    SGLANG_MIMO_ROUTER_SMALLM = EnvBool(False)
+    # MiMo-V2 prefill: run the two TBO halves of an extend batch on two streams (stream-parallel micro-batches),
+    # with large TP all-reduces on a dedicated communication stream, so one half's all-reduce overlaps the other
+    # half's compute. Needs --enable-two-batch-overlap (only extend batches are split under this flag).
+    SGLANG_MIMO_PREFILL_STREAM_SPLIT = EnvBool(False)
+    # CUs reserved for that communication stream (0: no CU mask, the stream gets high priority instead).
+    SGLANG_PREFILL_AR_COMM_CUS = EnvInt(32)
+    # Smallest all-reduce (bytes) that goes to the communication stream inside the split region.
+    SGLANG_PREFILL_AR_ASYNC_MIN_BYTES = EnvInt(16 * 1024 * 1024)
+    # In that region use aiter's FlyDSL mesh all-reduce with the fp16 wire format (no quantization; one rounding to
+    # bf16) on a grid of this many workgroups instead of the TP group's usual backend (RCCL / custom all-reduce).
+    # 0: off. 64 with 32 comm CUs measured best.
+    SGLANG_PREFILL_AR_FLY_FP16_GRID = EnvInt(0)
+    # In the stream-split region, use our custom 32-CU (1 CU/SE) bf16 two-shot mesh all-reduce with fp32
+    # accumulation instead of RCCL (tile_ar_bf16_gfx950.hip).
+    SGLANG_PREFILL_AR_CUSTOM_BF16 = EnvBool(False)
+    # Smallest extend batch (tokens) the stream split takes. 32768: whole 32K chunks only (half 16384); smaller
+    # halves reach GEMM rows a model's tables may not serve well (e.g. bf16 N6144 K2048 at M 8192 picks a FlyDSL
+    # tile that fails to launch on gfx950 with the current AITER).
+    SGLANG_MIMO_PREFILL_SPLIT_MIN_TOKENS = EnvInt(32768)
     # gfx950, ROCM_QUICK_REDUCE_QUANTIZATION=INT4: run QuickReduce through aiter's
     # QuickAllReduce dispatcher (FlyDSL INT4) instead of SGLang's HIP INT4 kernel.
     SGLANG_USE_AITER_FLYDSL_QUICK_REDUCE = EnvBool(False)

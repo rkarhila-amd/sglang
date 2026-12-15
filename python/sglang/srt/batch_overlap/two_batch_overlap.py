@@ -1014,6 +1014,253 @@ def model_forward_stages(
     return hidden_states
 
 
+_stream_split_streams = {}
+_stream_split_events = {}
+
+
+def model_forward_stream_split(
+    layers,
+    positions: torch.Tensor,
+    forward_batch: ForwardBatch,
+    hidden_states: torch.Tensor,
+    capture_indices=(),
+    aux_packer=None,
+):
+    """Stream-parallel micro-batches: the two TBO halves run whole layers on two streams (half A on the current
+    stream, half B on a side stream, issued A layer i then B layer i). Half B's layer i waits for half A's layer i
+    (B's queries read A's KV of that layer); half A never reads B. Large all-reduces go to the communication stream
+    (``comm_stream``), so one half's all-reduce overlaps the other half's compute. Layers run through their plain
+    forward; only the attention backend is switched per half, as in execute_overlapped_operations."""
+    from dataclasses import replace
+
+    from sglang.srt.batch_overlap.operations import _resolve_tbo_child_contexts
+    from sglang.srt.layers.dp_attention import set_dp_buffer_len
+    from sglang.srt.distributed.device_communicators.comm_stream import comm_stream_region
+    from sglang.srt.model_executor.forward_context import forward_context, get_forward_context
+
+    stream = residual_batch.stream_of(forward_batch)
+    pending = stream.pending
+    hidden_states, residual = stream.export(hidden_states)
+    parts = _model_forward_tbo_split_inputs(
+        hidden_states=hidden_states,
+        residual=residual,
+        positions=positions,
+        forward_batch=forward_batch,
+        zero_allocator=None,
+        layer_input_rows=layers[0].attn_boundary.incoming_residual_rows,
+    )
+    for part in parts:
+        part["hidden_states"], child_stream = ResidualStream.from_handoff(
+            part["hidden_states"],
+            part.pop("residual"),
+            pending.update if pending is not None else None,
+        )
+        part["forward_batch"].residual_stream = child_stream
+    original_len = hidden_states.shape[0]
+    forward_batch.residual_stream = None
+    del pending, stream, hidden_states, residual
+
+    if not getattr(model_forward_stream_split, "_logged", False):
+        model_forward_stream_split._logged = True
+        for k, part in enumerate(parts):
+            fb = part["forward_batch"]
+            hs = part["hidden_states"]
+            logger.info(
+                "stream split part %d: hidden %s, positions %s, input_ids %s, parent range %s, padded %s, "
+                "extend_seq_lens_cpu %s, seq_lens_cpu %s, batch_size %s, fb.positions %s",
+                k, tuple(getattr(hs, "shape", ())), tuple(part["positions"].shape),
+                tuple(fb.input_ids.shape) if fb.input_ids is not None else None,
+                fb.tbo_parent_token_range, fb.tbo_padded_len, fb.extend_seq_lens_cpu,
+                None if fb.seq_lens_cpu is None else fb.seq_lens_cpu.tolist(), fb.batch_size,
+                None if fb.positions is None else tuple(fb.positions.shape),
+            )
+    ctx_a, ctx_b = _resolve_tbo_child_contexts()
+    ctxs = []
+    for part, ctx in zip(parts, (ctx_a, ctx_b)):
+        fb = part["forward_batch"]
+        ctxs.append(
+            replace(
+                ctx if ctx is not None else get_forward_context(),
+                moe_num_token_non_padded=fb.moe_num_token_non_padded,
+                tbo_parent_token_range=fb.tbo_parent_token_range,
+                tbo_parent_dp_offset=fb.tbo_parent_dp_offset,
+            )
+        )
+    from sglang.srt.distributed.device_communicators.comm_stream import (
+        comm_stream_region,
+        get_compute_streams,
+    )
+
+    main = torch.cuda.current_stream()
+    side = _stream_split_streams.get(main.device)
+    if side is None:
+        side = _stream_split_streams[main.device] = torch.cuda.Stream(device=main.device)
+    comp_a, comp_b = get_compute_streams(main.device)
+    unmasked_streams = (main, side)
+    masked_streams = (comp_a, comp_b)
+    prev_stream = [main, main]
+    ev_ring = _stream_split_events.get(main.device)
+    if ev_ring is None:
+        with torch.cuda.device(main.device):
+            # 256 triples (> 2 * 70 layers) so no hipEvent is re-recorded while a prior wait is still in flight on ROCm
+            ev_ring = _stream_split_events[main.device] = [
+                [(torch.cuda.Event(), torch.cuda.Event(), torch.cuda.Event()) for _ in range(256)],
+                0,
+            ]
+    ev_triples, ev_idx = ev_ring
+    def _next_ev():
+        nonlocal ev_idx
+        t = ev_triples[ev_idx]
+        ev_idx = (ev_idx + 1) % 256
+        return t
+    from sglang.srt.layers.aux_hidden_states import AuxHiddenStatePacker
+
+    capture_indices = set(capture_indices)
+    n_cap = len(capture_indices)
+    packers = [AuxHiddenStatePacker(n_cap), AuxHiddenStatePacker(n_cap)] if n_cap else [None, None]
+    from sglang.srt.layers.dp_attention import _DpGatheredBufferWrapper as _dpw
+
+    dp_saved = {
+        k: getattr(_dpw, k, None)
+        for k in ("_global_dp_buffer_len", "_local_dp_buffer_len", "_dp_max_padding",
+                  "_global_num_tokens", "_global_num_tokens_gpu")
+    }
+
+    def _set_dp(fb):
+        set_dp_buffer_len(
+            fb.global_dp_buffer_len,
+            fb.tbo_padded_len,
+            fb.dp_padding_mode.is_max_len(),
+            fb.global_num_tokens_cpu,
+        )
+
+    ev_ag_b_prev = None
+    with comm_stream_region():
+        for j, layer in enumerate(layers):
+            # SWA layers (60/70): run compute on 224-CU streams (7 CUs/SE) complementary to the 32-CU comm stream.
+            # Full-attention layers (10/70): run on unmasked streams so attention keeps all 256 CUs.
+            is_swa = getattr(layer, "is_swa_layer", lambda: False)()
+            layer_streams = masked_streams if is_swa else unmasked_streams
+            can_two_phase = hasattr(layer, "attn_boundary") and hasattr(layer, "ffn_boundary") and hasattr(layer, "self_attn") and hasattr(layer, "mlp")
+
+            if can_two_phase:
+                ev_attn_a, ev_sw0, ev_sw1 = _next_ev()
+                ev_sw = (ev_sw0, ev_sw1)
+                # Phase 1: Attention (writes KV cache + o_proj) then immediately issue AR1 on comm_stream.
+                # Half B waits for half A's self_attn (NOT AR1_A), so self_attn_B overlaps AR1_A.
+                for i, part in enumerate(parts):
+                    s = layer_streams[i]
+                    if s is not prev_stream[i]:
+                        ev_sw[i].record(prev_stream[i])
+                        s.wait_event(ev_sw[i])
+                        prev_stream[i] = s
+                    fb = part["forward_batch"]
+                    _set_dp(fb)
+                    with torch.cuda.stream(s), forward_context(ctxs[i]):
+                        if i == 0 and ev_ag_b_prev is not None:
+                            # Serialize RCCL all_gather in attn_boundary.prepare across halves (A_j -> B_j -> A_{j+1})
+                            # so two streams never submit collectives to the same ncclComm_t out of order across ranks.
+                            s.wait_event(ev_ag_b_prev)
+                        if i == 1:
+                            s.wait_event(ev_attn_a)
+                        h = layer.attn_boundary.prepare(
+                            part["hidden_states"],
+                            fb,
+                            capture_gathered=packers[i] if j in capture_indices else None,
+                        )
+                        if i == 1:
+                            ev_ag_b_prev = _next_ev()[0]
+                            ev_ag_b_prev.record(s)
+                        if h.shape[0] != 0:
+                            h = layer.self_attn(
+                                positions=part["positions"],
+                                hidden_states=h,
+                                forward_batch=fb,
+                            )
+                        if i == 0:
+                            ev_attn_a.record(s)
+                        h = layer.attn_boundary.finish(h, fb)
+                        # Issue AR1 on comm_stream now (clears owed so ffn_boundary.prepare runs norm only).
+                        part["hidden_states"] = residual_batch.stream_of(fb).complete(h)
+
+                # Phase 2: FFN/MoE then immediately issue AR2 on comm_stream.
+                # Half A's MoE overlaps AR1_B; half B's MoE overlaps AR2_A; next layer's half A attn overlaps AR2_B.
+                for i, part in enumerate(parts):
+                    s = layer_streams[i]
+                    fb = part["forward_batch"]
+                    _set_dp(fb)
+                    with torch.cuda.stream(s), forward_context(ctxs[i]):
+                        h = layer.ffn_boundary.prepare(part["hidden_states"], fb)
+                        with layer.ffn_boundary.exit(fb) as ffn_exit:
+                            h = layer.mlp(h, fb)
+                        h = ffn_exit.finish(h)
+                        part["hidden_states"] = residual_batch.stream_of(fb).complete(h)
+            else:
+                done_a = None
+                for i, part in enumerate(parts):
+                    s = layer_streams[i]
+                    if s is not prev_stream[i]:
+                        s.wait_stream(prev_stream[i])
+                        prev_stream[i] = s
+                    fb = part["forward_batch"]
+                    _set_dp(fb)
+                    with torch.cuda.stream(s), forward_context(ctxs[i]):
+                        if i == 1:
+                            s.wait_event(done_a)
+                        part["hidden_states"] = layer(
+                            part["positions"],
+                            part["hidden_states"],
+                            part["forward_batch"],
+                            captured_last_layer_outputs=packers[i] if j in capture_indices else None,
+                        )
+                        if i == 0:
+                            done_a = torch.cuda.Event()
+                            done_a.record(s)
+    _, ev_end0, ev_end1 = _next_ev()
+    ev_end = (ev_end0, ev_end1)
+    for i, s in enumerate(prev_stream):
+        if s is not main:
+            ev_end[i].record(s)
+            main.wait_event(ev_end[i])
+    ev_ring[1] = ev_idx
+    # Keep raw HIP VRAM headroom (>= 2 GB) for ROCm/NCCL kernel scratch: multi-stream PyTorch caching
+    # allocator pools can otherwise reserve all remaining VRAM (Available Free mem: 0 MB -> HSA_STATUS_ERROR_OUT_OF_RESOURCES).
+    if torch.cuda.mem_get_info(main.device)[0] < (2 << 30):
+        main.synchronize()
+        torch.cuda.empty_cache()
+    # the parent batch's DP buffer lengths again (the next batch may be unsplit)
+    for k, v in dp_saved.items():
+        setattr(_dpw, k, v)
+    if n_cap:
+        # The halves' captures into the model's packer (its first n_cap slots), rows in token order: one copy.
+        a_cap, b_cap = packers[0].finalize(), packers[1].finalize()
+        feat = a_cap.shape[-1] // n_cap
+        rows_a, rows = a_cap.shape[0], a_cap.shape[0] + b_cap.shape[0]
+        like = a_cap[:1, :feat].expand(rows, feat)  # shape / dtype only, no storage
+        for c in range(n_cap):
+            slot = aux_packer.slot(like)
+            slot[:rows_a].copy_(a_cap[:, c * feat : (c + 1) * feat])
+            slot[rows_a:].copy_(b_cap[:, c * feat : (c + 1) * feat])
+    outputs = []
+    for part in parts:
+        outputs.append(
+            dict(
+                hidden_states=part["hidden_states"],
+                forward_batch=part["forward_batch"],
+                residual=residual_batch.stream_of(part["forward_batch"]),
+            )
+        )
+    # The layers' outputs are full token rows (the split input may have been scattered: dense FFN fully DP), so
+    # the merged length is the parent's token count, not the split input's row count.
+    merged_len = max(p["forward_batch"].tbo_parent_token_range[1] for p in parts)
+    hidden_states, forward_batch.residual_stream = _model_forward_tbo_merge_outputs(
+        *outputs, merged_len
+    )
+    for output in outputs:
+        output["forward_batch"].residual_stream = None
+    return hidden_states
+
+
 def _model_forward_tbo_split_inputs(
     hidden_states: torch.Tensor,
     residual: torch.Tensor,

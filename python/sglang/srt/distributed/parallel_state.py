@@ -519,6 +519,7 @@ class GroupCoordinator:
                 qr_rocm_arch_available,
             )
 
+        self._on_comm_stream = False
         self.pynccl_comm: Optional[PyNcclCommunicator] = None
         if use_pynccl and self.world_size > 1:
             self.pynccl_comm = PyNcclCommunicator(
@@ -777,6 +778,40 @@ class GroupCoordinator:
 
         if self.hpu_communicator is not None and not self.hpu_communicator.disabled:
             return self.hpu_communicator.all_reduce(input_)
+
+        # Stream-parallel prefill (SGLANG_MIMO_PREFILL_STREAM_SPLIT): a large all-reduce inside the split region
+        # runs on the communication stream so it overlaps the other micro-batch's compute. Quick reduce is left
+        # where it is: its persistent full-GPU kernel cannot share the GPU.
+        if not self._on_comm_stream:
+            from sglang.srt.distributed.device_communicators import comm_stream
+
+            if comm_stream.should_use_comm_stream(input_) and not (
+                self.qr_comm is not None
+                and not self.qr_comm.disabled
+                and self.qr_comm.should_quick_allreduce(input_)
+            ):
+                self._on_comm_stream = True
+                try:
+                    def _ar(x):
+                        out = comm_stream.custom_bf16_allreduce(self, x)
+                        if out is not None:
+                            return out
+                        out = comm_stream.fly_fp16_allreduce(self, x)
+                        if out is not None:
+                            return out
+                        with comm_stream.rccl_ordered(x.device):
+                            return self.all_reduce(x)
+
+                    return comm_stream.run_on_comm_stream(_ar, input_)
+                finally:
+                    self._on_comm_stream = False
+            if comm_stream.in_comm_stream_region() and input_.is_cuda:
+                self._on_comm_stream = True
+                try:
+                    with comm_stream.rccl_ordered(input_.device):
+                        return self.all_reduce(input_)
+                finally:
+                    self._on_comm_stream = False
 
         if self.xpu_communicator is not None and not self.xpu_communicator.disabled:
             # Route through inplace_all_reduce custom op so Dynamo treats this as
@@ -1201,6 +1236,15 @@ class GroupCoordinator:
         output: torch.Tensor,
         input: torch.Tensor,
     ) -> torch.Tensor:
+        from sglang.srt.distributed.device_communicators import comm_stream
+        with comm_stream.rccl_ordered(input.device) if input.is_cuda else contextlib.nullcontext():
+            return self._reduce_scatter_tensor_impl(output, input)
+
+    def _reduce_scatter_tensor_impl(
+        self,
+        output: torch.Tensor,
+        input: torch.Tensor,
+    ) -> torch.Tensor:
         pynccl_comm = self.get_available_pynccl_comm()
         if pynccl_comm is not None and (
             not pynccl_comm.disabled or self.is_symmetric_memory_enabled()
@@ -1394,6 +1438,11 @@ class GroupCoordinator:
         return output
 
     def _all_gather_into_tensor(self, output: torch.Tensor, input: torch.Tensor):
+        from sglang.srt.distributed.device_communicators import comm_stream
+        with comm_stream.rccl_ordered(input.device) if input.is_cuda else contextlib.nullcontext():
+            return self._all_gather_into_tensor_impl(output, input)
+
+    def _all_gather_into_tensor_impl(self, output: torch.Tensor, input: torch.Tensor):
         # Custom all-gather (ROCm): AITER's, or carv2's on gfx1250 SPX TP2/TP4.
         # Set SGLANG_USE_AITER_AG=0 to disable both.
         # The communicator's should_custom_ag owns shape/layout validation
