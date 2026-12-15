@@ -797,9 +797,19 @@ class GroupCoordinator:
                         if out is not None:
                             return out
                         out = comm_stream.fly_fp16_allreduce(self, x)
-                        return out if out is not None else self.all_reduce(x)
+                        if out is not None:
+                            return out
+                        with comm_stream.rccl_ordered(x.device):
+                            return self.all_reduce(x)
 
                     return comm_stream.run_on_comm_stream(_ar, input_)
+                finally:
+                    self._on_comm_stream = False
+            if comm_stream.in_comm_stream_region() and input_.is_cuda:
+                self._on_comm_stream = True
+                try:
+                    with comm_stream.rccl_ordered(input_.device):
+                        return self.all_reduce(input_)
                 finally:
                     self._on_comm_stream = False
 
@@ -1226,6 +1236,15 @@ class GroupCoordinator:
         output: torch.Tensor,
         input: torch.Tensor,
     ) -> torch.Tensor:
+        from sglang.srt.distributed.device_communicators import comm_stream
+        with comm_stream.rccl_ordered(input.device) if input.is_cuda else contextlib.nullcontext():
+            return self._reduce_scatter_tensor_impl(output, input)
+
+    def _reduce_scatter_tensor_impl(
+        self,
+        output: torch.Tensor,
+        input: torch.Tensor,
+    ) -> torch.Tensor:
         pynccl_comm = self.get_available_pynccl_comm()
         if pynccl_comm is not None and (
             not pynccl_comm.disabled or self.is_symmetric_memory_enabled()
@@ -1419,6 +1438,11 @@ class GroupCoordinator:
         return output
 
     def _all_gather_into_tensor(self, output: torch.Tensor, input: torch.Tensor):
+        from sglang.srt.distributed.device_communicators import comm_stream
+        with comm_stream.rccl_ordered(input.device) if input.is_cuda else contextlib.nullcontext():
+            return self._all_gather_into_tensor_impl(output, input)
+
+    def _all_gather_into_tensor_impl(self, output: torch.Tensor, input: torch.Tensor):
         # Custom all-gather (ROCm): AITER's, or carv2's on gfx1250 SPX TP2/TP4.
         # Set SGLANG_USE_AITER_AG=0 to disable both.
         # The communicator's should_custom_ag owns shape/layout validation

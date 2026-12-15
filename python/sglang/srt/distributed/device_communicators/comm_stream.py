@@ -21,6 +21,7 @@ logger = logging.getLogger(__name__)
 _comm_streams = {}
 _comp_streams = {}
 _comm_events = {}
+_rccl_state = {}
 _COMM_EV_RING = 512  # > 4 * 70 layers = 280 ARs/chunk; prevents ROCm hipEvent reuse while in flight
 _active = 0
 _fly = {}
@@ -35,10 +36,40 @@ def comm_stream_region():
         yield
     finally:
         _active -= 1
+        if _active == 0:
+            for st in _rccl_state.values():
+                st[2] = None
+                st[3] = None
 
 
 def in_comm_stream_region() -> bool:
     return _active > 0
+
+
+@contextlib.contextmanager
+def rccl_ordered(device: torch.device):
+    """Serialize all non-custom collectives (RCCL/pynccl/ca_comm) across sA, sB, and comm_stream during
+    ``comm_stream_region()`` so two streams never submit collectives to the same communicator out of order
+    across ranks (which deadlocks ROCm/RCCL at 100% GPU use / 0% mem BW)."""
+    if _active <= 0:
+        yield
+        return
+    key = device.index if device.index is not None else torch.cuda.current_device()
+    st = _rccl_state.get(key)
+    if st is None:
+        with torch.cuda.device(key):
+            st = _rccl_state[key] = [[torch.cuda.Event() for _ in range(_COMM_EV_RING)], 0, None, None]
+    cur = torch.cuda.current_stream(device)
+    if st[2] is not None and st[3] != cur.cuda_stream:
+        cur.wait_event(st[2])
+    try:
+        yield
+    finally:
+        ev = st[0][st[1]]
+        st[1] = (st[1] + 1) % _COMM_EV_RING
+        ev.record(cur)
+        st[2] = ev
+        st[3] = cur.cuda_stream
 
 
 def _hip_lib():

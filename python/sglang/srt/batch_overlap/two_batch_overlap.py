@@ -1102,16 +1102,16 @@ def model_forward_stream_split(
     ev_ring = _stream_split_events.get(main.device)
     if ev_ring is None:
         with torch.cuda.device(main.device):
-            # 128 triples (> 70 layers) so no hipEvent is re-recorded while a prior wait is still in flight on ROCm
+            # 256 triples (> 2 * 70 layers) so no hipEvent is re-recorded while a prior wait is still in flight on ROCm
             ev_ring = _stream_split_events[main.device] = [
-                [(torch.cuda.Event(), torch.cuda.Event(), torch.cuda.Event()) for _ in range(128)],
+                [(torch.cuda.Event(), torch.cuda.Event(), torch.cuda.Event()) for _ in range(256)],
                 0,
             ]
     ev_triples, ev_idx = ev_ring
     def _next_ev():
         nonlocal ev_idx
         t = ev_triples[ev_idx]
-        ev_idx = (ev_idx + 1) % 128
+        ev_idx = (ev_idx + 1) % 256
         return t
     from sglang.srt.layers.aux_hidden_states import AuxHiddenStatePacker
 
@@ -1134,6 +1134,7 @@ def model_forward_stream_split(
             fb.global_num_tokens_cpu,
         )
 
+    ev_ag_b_prev = None
     with comm_stream_region():
         for j, layer in enumerate(layers):
             # SWA layers (60/70): run compute on 224-CU streams (7 CUs/SE) complementary to the 32-CU comm stream.
@@ -1156,6 +1157,10 @@ def model_forward_stream_split(
                     fb = part["forward_batch"]
                     _set_dp(fb)
                     with torch.cuda.stream(s), forward_context(ctxs[i]):
+                        if i == 0 and ev_ag_b_prev is not None:
+                            # Serialize RCCL all_gather in attn_boundary.prepare across halves (A_j -> B_j -> A_{j+1})
+                            # so two streams never submit collectives to the same ncclComm_t out of order across ranks.
+                            s.wait_event(ev_ag_b_prev)
                         if i == 1:
                             s.wait_event(ev_attn_a)
                         h = layer.attn_boundary.prepare(
@@ -1163,6 +1168,9 @@ def model_forward_stream_split(
                             fb,
                             capture_gathered=packers[i] if j in capture_indices else None,
                         )
+                        if i == 1:
+                            ev_ag_b_prev = _next_ev()[0]
+                            ev_ag_b_prev.record(s)
                         if h.shape[0] != 0:
                             h = layer.self_attn(
                                 positions=part["positions"],
